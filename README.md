@@ -32,6 +32,17 @@ rtz save && rtz kill && rtz resurrect
 rtz start app.js --watch --ignore-watch "logs,*.tmp" --watch-delay 1
 ```
 
+`examples/` has a small app to try this with: `sample.js` logs a tick every
+`INTERVAL_MS` (default 1000) and exits on `SIGINT`/`SIGTERM`, and
+`ecosystem.config.js` and `ecosystem.yml` start it as `sample`, with a 5 s
+interval under `--env production`. Run the YAML file from the repository root,
+since its relative `cwd` resolves against the current directory.
+
+```sh
+rtz start examples/sample.js
+rtz start examples/ecosystem.yml --env production
+```
+
 Supported commands: `start`, `stop`, `restart`, `reload`, `delete`, `list`
 (`ls`, `l`, `ps`, `status`), `jlist`, `prettylist`, `describe`, `logs`,
 `flush`, `reloadLogs`, `save`, `resurrect`, `reset`, `sendSignal`, `pid`,
