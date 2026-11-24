@@ -168,6 +168,37 @@ check "relative out_file resolves against cwd" "$WORK/custom/b.log" field '.[] |
 rtz stop eco >/dev/null
 check "a namespace is a target" "stopped,stopped" field 'map(.pm2_env.status) | join(",")'
 
+# --- YAML ecosystem file ----------------------------------------------------
+rtz delete all >/dev/null
+cat > ecosystem.yml <<'YAML'
+# pm2-style YAML config
+apps:
+  - name: yaml-a          # comment after a value
+    script: ./printer.sh
+    namespace: yaml
+    env:
+      GREETING: from yaml
+    env_production:
+      GREETING: "yaml prod"
+  - name: yaml-b
+    script: sleep
+    args: [1000]
+    namespace: yaml
+    autorestart: false
+    kill_timeout: 500
+YAML
+rtz start ecosystem.yml --env production >/dev/null 2>&1
+wait_for "a YAML ecosystem starts every app" 'map(select(.pm2_env.namespace=="yaml") | .pm2_env.status) | join(",")' "online,online"
+sleep 0.3
+check "YAML env_production applies" "1" sh -c "grep -c 'hello from yaml-a with yaml prod' \"$RTZ_HOME/logs/yaml-a-out.log\""
+check "YAML scalars keep their types" "false 500" field '.[] | select(.name=="yaml-b") | "\(.pm2_env.autorestart) \(.pm2_env.kill_timeout)"'
+rtz delete ecosystem.yml >/dev/null
+check "delete with a YAML file removes its apps" "0" field 'length'
+printf 'apps:\n  - name: bad\n   script: x\n' > broken.yaml
+check "malformed YAML names the line" "1" sh -c "\"$RTZ\" start broken.yaml 2>&1 | grep -c 'line 3: bad indentation'"
+rtz start ecosystem.json --env production >/dev/null 2>&1
+wait_for "ecosystem.json apps back for the next tests" 'map(.name) | sort | join(",")' "eco-a,eco-b"
+
 # --- save / resurrect, kill stops apps -------------------------------------
 rtz start eco >/dev/null
 rtz save >/dev/null

@@ -5,6 +5,7 @@ const std = @import("std");
 const sys = @import("sys.zig");
 const app = @import("app.zig");
 const paths = @import("paths.zig");
+const yaml = @import("yaml.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -317,10 +318,16 @@ pub fn isConfigFile(name: []const u8) bool {
 /// Loads an ecosystem file: JSON directly, JavaScript through node.
 pub fn loadFile(a: Allocator, path: []const u8, ctx: Context) Error!Value {
     const full = try resolvePath(a, ctx.cwd, path, ctx.env);
+    if (std.mem.indexOf(u8, path, ".yml") != null or std.mem.indexOf(u8, path, ".yaml") != null) {
+        const text = sys.readFileAlloc(a, full, 16 * 1024 * 1024) catch return invalid("File {s} not found", .{full});
+        var diag: yaml.Diag = .{};
+        return yaml.parse(a, text, &diag) catch |e| switch (e) {
+            error.Invalid => invalid("File {s} malformated: line {d}: {s}", .{ full, diag.line, diag.msg }),
+            else => e,
+        };
+    }
     const text = if (std.mem.indexOf(u8, path, ".json") != null)
         sys.readFileAlloc(a, full, 16 * 1024 * 1024) catch return invalid("File {s} not found", .{full})
-    else if (std.mem.indexOf(u8, path, ".yml") != null or std.mem.indexOf(u8, path, ".yaml") != null)
-        return invalid("YAML ecosystem files are not supported yet; use JSON or .config.js", .{})
     else
         try evalJsConfig(a, full, ctx);
     return std.json.parseFromSliceLeaky(Value, a, text, .{}) catch invalid("File {s} malformated", .{full});

@@ -618,7 +618,7 @@ fn cmdStart(x: Ctx) !void {
     const pos = x.p.positional.items;
     if (pos.len == 0) {
         // pm2 falls back to ecosystem.config.js in the current directory.
-        for ([_][]const u8{ "ecosystem.config.js", "ecosystem.config.cjs", "ecosystem.json" }) |f| {
+        for ([_][]const u8{ "ecosystem.config.js", "ecosystem.config.cjs", "ecosystem.json", "ecosystem.yml", "ecosystem.yaml" }) |f| {
             const full = try std.fs.path.join(x.a, &.{ x.cwd, f });
             if (sys.exists(try sys.dupeZ(x.a, full))) return startConfig(x, f, "start");
         }

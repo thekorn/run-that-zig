@@ -5,7 +5,7 @@ It keeps pm2's user-facing side (commands, options, ecosystem files, log
 layout and `jlist` output) and uses its own daemon protocol and home directory.
 
 Status: the daemon/runner works on Linux in fork mode, with watch mode.
-Cluster mode, YAML configs, log rotation and startup scripts are not done yet.
+Cluster mode, log rotation and startup scripts are not done yet.
 
 ## Build and test
 
@@ -38,13 +38,20 @@ Supported commands: `start`, `stop`, `restart`, `reload`, `delete`, `list`
 `ping`, `kill`. Run `rtz help` for the start options.
 
 Targets work as in pm2: an id, a name, a namespace, `all`, or a config file.
-Ecosystem files can be JSON or `.config.js` (evaluated with `node`), and use
-pm2's keys: `script`, `args`, `interpreter`, `interpreter_args`, `cwd`, `env`,
+Ecosystem files can be JSON, YAML (`.yml`/`.yaml`) or `.config.js` (evaluated
+with `node`), and use pm2's keys: `script`, `args`, `interpreter`, `interpreter_args`, `cwd`, `env`,
 `env_<name>`, `namespace`, `autorestart`, `max_restarts`, `min_uptime`,
 `restart_delay`, `exp_backoff_restart_delay`, `kill_timeout`,
 `max_memory_restart`, `stop_exit_codes`, `time`, `log_date_format`,
 `out_file`, `error_file`, `log_file`, `pid_file`, `merge_logs`, `disable_logs`,
 `watch`, `ignore_watch`, `watch_delay`.
+
+YAML is read by rtz's own parser, with the types js-yaml (pm2's parser) gives
+plain values: `true`/`false`, `null`/`~`, integers and floats; anything else,
+like `300M`, is a string. It covers block mappings and lists, flow `[...]` and
+`{...}`, quoted strings, `|`/`>` block text, and comments. Anchors, aliases,
+tags, multi-line quoted strings and multiple documents are rejected with the
+line number.
 
 ## Watch mode
 
