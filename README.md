@@ -15,6 +15,9 @@ zig build test         # unit tests
 zig build e2e          # end-to-end tests against a real daemon (needs bash, jq)
 ```
 
+With [devenv](https://devenv.sh), `devenv shell` provides Zig 0.17.1, ZLS,
+node and jq, and `devenv test` runs the unit and end-to-end tests.
+
 ## Usage
 
 ```sh
