@@ -152,18 +152,20 @@ pub fn acceptNonBlocking(listen_fd: fd_t) ?fd_t {
 
 /// Raises the soft open-file limit as far as allowed and returns the limit
 /// it had before. macOS refuses a soft limit above kern.maxfilesperproc,
-/// often below an unlimited hard limit, so it falls back to OPEN_MAX.
+/// which is often below an unlimited hard limit.
 pub fn raiseFileLimit() ?c.rlimit {
     var old: c.rlimit = undefined;
     if (c.getrlimit(.NOFILE, &old) != 0) return null;
     var new = old;
     new.cur = old.max;
-    if (c.setrlimit(.NOFILE, &new) == 0) return old;
-    if (builtin.os.tag.isDarwin() and old.cur < c.OPEN_MAX) {
-        new.cur = @min(old.max, c.OPEN_MAX);
-        if (c.setrlimit(.NOFILE, &new) == 0) return old;
+    if (builtin.os.tag.isDarwin()) {
+        var per_proc: c_int = 0;
+        var len: usize = @sizeOf(c_int);
+        const known = c.sysctlbyname("kern.maxfilesperproc", &per_proc, &len, null, 0) == 0 and per_proc > 0;
+        new.cur = @min(old.max, if (known) @as(c.rlim_t, @intCast(per_proc)) else c.OPEN_MAX);
     }
-    return null;
+    if (new.cur <= old.cur or c.setrlimit(.NOFILE, &new) != 0) return null;
+    return old;
 }
 
 /// The absolute path of the running executable.
