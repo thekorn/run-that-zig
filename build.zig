@@ -20,7 +20,11 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     b.step("run", "Run rtz").dependOn(&run_cmd.step);
 
-    const unit_tests = b.addTest(.{ .root_module = exe.root_module });
+    const unit_tests = b.addTest(.{
+        .root_module = exe.root_module,
+        // Lists each test with its time; see the header of test_runner.zig.
+        .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
+    });
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
