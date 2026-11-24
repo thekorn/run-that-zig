@@ -1,0 +1,835 @@
+//! The `rtz` command line: pm2's process-management commands and options,
+//! driving the daemon over RTZ_HOME/rtz.sock (started on first use).
+const std = @import("std");
+const c = std.c;
+const sys = @import("sys.zig");
+const app = @import("app.zig");
+const paths = @import("paths.zig");
+const config = @import("config.zig");
+const daemon = @import("daemon.zig");
+const timefmt = @import("timefmt.zig");
+
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const ObjectMap = std.json.ObjectMap;
+
+pub const Failed = error{Reported};
+
+fn printErr(comptime fmt: []const u8, args: anytype) Failed {
+    var buf: [2048]u8 = undefined;
+    sys.writeAll(2, std.fmt.bufPrint(&buf, "[RTZ][ERROR] " ++ fmt ++ "\n", args) catch "[RTZ][ERROR]\n");
+    return error.Reported;
+}
+
+// ------------------------------------------------------------------ client
+
+const Client = struct {
+    a: Allocator,
+    fd: c.fd_t,
+    next_id: i64 = 1,
+    buf: std.ArrayList(u8) = .empty,
+
+    fn call(cl: *Client, method: []const u8, params: anytype) !Value {
+        var aw: std.Io.Writer.Allocating = .init(cl.a);
+        try aw.writer.print("{{\"id\":{d},\"method\":\"{s}\",\"params\":", .{ cl.next_id, method });
+        try std.json.Stringify.value(params, .{}, &aw.writer);
+        try aw.writer.writeAll("}\n");
+        cl.next_id += 1;
+        sys.writeAll(cl.fd, aw.written());
+        while (true) {
+            const reply = try cl.readMessage() orelse return printErr("daemon closed the connection", .{});
+            if (reply != .object) continue;
+            if (reply.object.get("event") != null) continue;
+            if (reply.object.get("error")) |e| return printErr("{s}", .{if (e == .string) e.string else "unknown error"});
+            return reply.object.get("result") orelse .null;
+        }
+    }
+
+    fn readMessage(cl: *Client) !?Value {
+        while (true) {
+            if (std.mem.indexOfScalar(u8, cl.buf.items, '\n')) |nl| {
+                const line = try cl.a.dupe(u8, cl.buf.items[0..nl]);
+                std.mem.copyForwards(u8, cl.buf.items, cl.buf.items[nl + 1 ..]);
+                cl.buf.shrinkRetainingCapacity(cl.buf.items.len - nl - 1);
+                return try std.json.parseFromSliceLeaky(Value, cl.a, line, .{});
+            }
+            var tmp: [65536]u8 = undefined;
+            const n = c.read(cl.fd, &tmp, tmp.len);
+            if (n < 0 and sys.errno() == .INTR) continue;
+            if (n <= 0) return null;
+            try cl.buf.appendSlice(cl.a, tmp[0..@intCast(n)]);
+        }
+    }
+};
+
+fn connect(a: Allocator, home: paths.Home, autostart: bool) !?Client {
+    if (try sys.connectUnix(home.sock)) |fd| return .{ .a = a, .fd = fd };
+    if (!autostart) return null;
+    msg("Spawning RTZ daemon with rtz_home={s}", .{home.root});
+    try spawnDaemon(a, home);
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        if (try sys.connectUnix(home.sock)) |fd| {
+            msg("RTZ Successfully daemonized", .{});
+            return .{ .a = a, .fd = fd };
+        }
+        sys.sleepMs(50);
+    }
+    return printErr("daemon did not start; see {s}", .{home.log_file});
+}
+
+/// Double-forks a detached `rtz __daemon` with output appended to rtz.log.
+fn spawnDaemon(a: Allocator, home: paths.Home) !void {
+    try sys.mkdirP(a, home.root);
+    var exe_buf: [4096]u8 = undefined;
+    const n = c.readlink("/proc/self/exe", &exe_buf, exe_buf.len - 1);
+    if (n <= 0) return error.SysCall;
+    exe_buf[@intCast(n)] = 0;
+    const argv = try sys.toArgv(a, &.{ exe_buf[0..@intCast(n)], "__daemon" });
+    const log_fd = sys.openAppend(home.log_file);
+    const devnull = c.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+    const root = try sys.dupeZ(a, home.root);
+    const pid = c.fork();
+    if (pid < 0) return error.SysCall;
+    if (pid == 0) {
+        _ = c.setsid();
+        if (c.fork() != 0) c._exit(0);
+        _ = c.dup2(devnull, 0);
+        _ = c.dup2(log_fd, 1);
+        _ = c.dup2(log_fd, 2);
+        _ = c.chdir(root.ptr);
+        _ = c.execve(argv[0].?, argv, @ptrCast(sys.environ));
+        c._exit(127);
+    }
+    _ = c.waitpid(pid, null, 0);
+    sys.close(log_fd);
+    sys.close(devnull);
+}
+
+// ---------------------------------------------------------------- options
+
+const Kind = enum { string, flag, negate };
+const Spec = struct { long: []const u8, short: ?u8 = null, key: []const u8, kind: Kind = .string };
+
+/// pm2 CLI options, mapped to ecosystem keys.
+const specs = [_]Spec{
+    .{ .long = "name", .short = 'n', .key = "name" },
+    .{ .long = "namespace", .key = "namespace" },
+    .{ .long = "interpreter", .key = "interpreter" },
+    .{ .long = "interpreter-args", .key = "node_args" },
+    .{ .long = "node-args", .key = "node_args" },
+    .{ .long = "cwd", .key = "cwd" },
+    .{ .long = "max-restarts", .key = "max_restarts" },
+    .{ .long = "min-uptime", .key = "min_uptime" },
+    .{ .long = "restart-delay", .key = "restart_delay" },
+    .{ .long = "exp-backoff-restart-delay", .key = "exp_backoff_restart_delay" },
+    .{ .long = "kill-timeout", .key = "kill_timeout" },
+    .{ .long = "max-memory-restart", .key = "max_memory_restart" },
+    .{ .long = "stop-exit-codes", .key = "stop_exit_codes" },
+    .{ .long = "log-date-format", .key = "log_date_format" },
+    .{ .long = "output", .short = 'o', .key = "out_file" },
+    .{ .long = "error", .short = 'e', .key = "error_file" },
+    .{ .long = "log", .short = 'l', .key = "log_file" },
+    .{ .long = "pid", .short = 'p', .key = "pid_file" },
+    .{ .long = "instances", .short = 'i', .key = "instances" },
+    .{ .long = "time", .key = "time", .kind = .flag },
+    .{ .long = "merge-logs", .key = "merge_logs", .kind = .flag },
+    .{ .long = "disable-logs", .key = "disable_logs", .kind = .flag },
+    .{ .long = "watch", .short = 'w', .key = "watch", .kind = .flag },
+    .{ .long = "no-autorestart", .key = "autorestart", .kind = .negate },
+    // Options of rtz itself rather than of an app.
+    .{ .long = "env", .key = "@env" },
+    .{ .long = "only", .key = "@only" },
+    .{ .long = "lines", .key = "@lines" },
+    .{ .long = "force", .short = 'f', .key = "@force", .kind = .flag },
+    .{ .long = "update-env", .key = "@update_env", .kind = .flag },
+    .{ .long = "raw", .key = "@raw", .kind = .flag },
+    .{ .long = "nostream", .key = "@nostream", .kind = .flag },
+    .{ .long = "out", .key = "@out", .kind = .flag },
+    .{ .long = "err", .key = "@err", .kind = .flag },
+    .{ .long = "silent", .short = 's', .key = "@silent", .kind = .flag },
+};
+
+const Parsed = struct {
+    positional: std.ArrayList([]const u8) = .empty,
+    /// Everything after `--`: the script's arguments.
+    script_args: ?[]const []const u8 = null,
+    /// App options under ecosystem keys; rtz options under "@" keys.
+    opts: ObjectMap = .empty,
+
+    fn has(p: Parsed, key: []const u8) bool {
+        const v = p.opts.get(key) orelse return false;
+        return v != .bool or v.bool;
+    }
+    fn str(p: Parsed, key: []const u8) ?[]const u8 {
+        const v = p.opts.get(key) orelse return null;
+        return if (v == .string) v.string else null;
+    }
+};
+
+fn parseArgs(a: Allocator, args: []const []const u8) !Parsed {
+    var p: Parsed = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--")) {
+            p.script_args = args[i + 1 ..];
+            break;
+        }
+        if (arg.len < 2 or arg[0] != '-') {
+            try p.positional.append(a, arg);
+            continue;
+        }
+        var name = arg[1..];
+        var inline_val: ?[]const u8 = null;
+        var spec: ?Spec = null;
+        if (arg[1] == '-') {
+            name = arg[2..];
+            if (std.mem.indexOfScalar(u8, name, '=')) |eq| {
+                inline_val = name[eq + 1 ..];
+                name = name[0..eq];
+            }
+            for (specs) |s| if (std.mem.eql(u8, s.long, name)) {
+                spec = s;
+            };
+        } else if (arg.len == 2) {
+            for (specs) |s| if (s.short == arg[1]) {
+                spec = s;
+            };
+        }
+        const s = spec orelse return printErr("unknown option '{s}'", .{arg});
+        switch (s.kind) {
+            .flag => try p.opts.put(a, s.key, .{ .bool = true }),
+            .negate => try p.opts.put(a, s.key, .{ .bool = false }),
+            .string => {
+                const val = inline_val orelse blk: {
+                    i += 1;
+                    if (i >= args.len) return printErr("option '{s}' argument missing", .{arg});
+                    break :blk args[i];
+                };
+                try p.opts.put(a, s.key, .{ .string = val });
+            },
+        }
+    }
+    // pm2 takes stop exit codes as a list.
+    if (p.str("stop_exit_codes")) |codes| {
+        var arr: std.json.Array = .init(a);
+        var it = std.mem.tokenizeAny(u8, codes, ", ");
+        while (it.next()) |code| try arr.append(.{ .string = code });
+        try p.opts.put(a, "stop_exit_codes", .{ .array = arr });
+    }
+    return p;
+}
+
+// ------------------------------------------------------------------ output
+
+const Out = struct {
+    aw: std.Io.Writer.Allocating,
+
+    fn w(o: *Out) *std.Io.Writer {
+        return &o.aw.writer;
+    }
+    fn flush(o: *Out) void {
+        sys.writeAll(1, o.aw.written());
+        o.aw.clearRetainingCapacity();
+    }
+};
+
+fn msg(comptime fmt: []const u8, args: anytype) void {
+    var buf: [2048]u8 = undefined;
+    sys.writeAll(1, std.fmt.bufPrint(&buf, "[RTZ] " ++ fmt ++ "\n", args) catch return);
+}
+
+fn field(v: Value, key: []const u8) Value {
+    if (v != .object) return .null;
+    return v.object.get(key) orelse .null;
+}
+fn fstr(v: Value, key: []const u8) []const u8 {
+    const f = field(v, key);
+    return if (f == .string) f.string else "";
+}
+fn fint(v: Value, key: []const u8) i64 {
+    const f = field(v, key);
+    return switch (f) {
+        .integer => |i| i,
+        .float => |x| @intFromFloat(x),
+        else => 0,
+    };
+}
+
+fn displayWidth(s: []const u8) usize {
+    return std.unicode.utf8CountCodepoints(s) catch s.len;
+}
+
+/// Draws a pm2-style box table. `header` may be empty for key/value tables.
+fn table(w: *std.Io.Writer, header: []const []const u8, rows: []const []const []const u8) !void {
+    const ncols = if (header.len > 0) header.len else rows[0].len;
+    var widths: [16]usize = @splat(0);
+    for (header, 0..) |h, i| widths[i] = displayWidth(h);
+    for (rows) |row| for (row, 0..) |cell, i| {
+        widths[i] = @max(widths[i], displayWidth(cell));
+    };
+    const rule = struct {
+        fn f(wr: *std.Io.Writer, wd: []const usize, l: []const u8, m: []const u8, r: []const u8) !void {
+            try wr.writeAll(l);
+            for (wd, 0..) |n, i| {
+                if (i > 0) try wr.writeAll(m);
+                for (0..n + 2) |_| try wr.writeAll("─");
+            }
+            try wr.writeAll(r);
+            try wr.writeAll("\n");
+        }
+    }.f;
+    const line = struct {
+        fn f(wr: *std.Io.Writer, wd: []const usize, cells: []const []const u8) !void {
+            for (cells, 0..) |cell, i| {
+                try wr.writeAll("│ ");
+                try wr.writeAll(cell);
+                for (0..wd[i] - displayWidth(cell) + 1) |_| try wr.writeByte(' ');
+            }
+            try wr.writeAll("│\n");
+        }
+    }.f;
+    try rule(w, widths[0..ncols], "┌", "┬", "┐");
+    if (header.len > 0) {
+        try line(w, widths[0..ncols], header);
+        try rule(w, widths[0..ncols], "├", "┼", "┤");
+    }
+    for (rows) |row| try line(w, widths[0..ncols], row);
+    try rule(w, widths[0..ncols], "└", "┴", "┘");
+}
+
+/// pm2's timeSince.
+fn since(a: Allocator, ms: i64) ![]const u8 {
+    const s = @divFloor(@max(ms, 0), 1000);
+    if (s < 60) return std.fmt.allocPrint(a, "{d}s", .{s});
+    if (s < 3600) return std.fmt.allocPrint(a, "{d}m", .{@divFloor(s, 60)});
+    if (s < 86400) return std.fmt.allocPrint(a, "{d}h", .{@divFloor(s, 3600)});
+    if (s < 86400 * 30) return std.fmt.allocPrint(a, "{d}D", .{@divFloor(s, 86400)});
+    if (s < 86400 * 365) return std.fmt.allocPrint(a, "{d}M", .{@divFloor(s, 86400 * 30)});
+    return std.fmt.allocPrint(a, "{d}Y", .{@divFloor(s, 86400 * 365)});
+}
+
+/// pm2's bytesToSize with one decimal.
+fn bytes(a: Allocator, n: i64) ![]const u8 {
+    if (n <= 0) return "0b";
+    const units = [_][]const u8{ "b", "kb", "mb", "gb", "tb" };
+    var v: f64 = @floatFromInt(n);
+    var u: usize = 0;
+    while (v >= 1024 and u + 1 < units.len) : (u += 1) v /= 1024;
+    if (u == 0) return std.fmt.allocPrint(a, "{d}b", .{n});
+    return std.fmt.allocPrint(a, "{d:.1}{s}", .{ v, units[u] });
+}
+
+fn printList(a: Allocator, out: *Out, list: Value, env: *const std.process.Environ.Map) !void {
+    const header = [_][]const u8{ "id", "name", "namespace", "mode", "pid", "uptime", "↺", "status", "cpu", "mem", "user", "watching" };
+    const items = if (list == .array) list.array.items else &.{};
+    if (items.len == 0) {
+        try out.w().writeAll("No process found. Use `rtz start <script>` to start one.\n");
+        return;
+    }
+    const now = sys.realtimeMs();
+    const user = env.get("USER") orelse "N/A";
+    var rows: std.ArrayList([]const []const u8) = .empty;
+    for (items) |p| {
+        const e = field(p, "pm2_env");
+        const status = fstr(e, "status");
+        const online = std.mem.eql(u8, status, "online");
+        const monit = field(p, "monit");
+        const cpu = field(monit, "cpu");
+        const cpu_f: f64 = switch (cpu) {
+            .float => |f| f,
+            .integer => |i| @floatFromInt(i),
+            else => 0,
+        };
+        const row = try a.dupe([]const u8, &.{
+            try std.fmt.allocPrint(a, "{d}", .{fint(p, "pm_id")}),
+            fstr(p, "name"),
+            fstr(e, "namespace"),
+            "fork",
+            try std.fmt.allocPrint(a, "{d}", .{fint(p, "pid")}),
+            if (online) try since(a, now - fint(e, "pm_uptime")) else "0",
+            try std.fmt.allocPrint(a, "{d}", .{fint(e, "restart_time")}),
+            status,
+            try std.fmt.allocPrint(a, "{d}%", .{@round(cpu_f)}),
+            try bytes(a, fint(monit, "memory")),
+            user,
+            "disabled",
+        });
+        try rows.append(a, row);
+    }
+    try table(out.w(), &header, rows.items);
+}
+
+fn printDescribe(a: Allocator, out: *Out, list: Value) !void {
+    const now = sys.realtimeMs();
+    for (list.array.items) |p| {
+        const e = field(p, "pm2_env");
+        try out.w().print(" Describing process with id {d} - name {s} \n", .{ fint(p, "pm_id"), fstr(p, "name") });
+        const args = field(e, "args");
+        var args_text: []const u8 = "N/A";
+        if (args == .array and args.array.items.len > 0) args_text = try std.json.Stringify.valueAlloc(a, args, .{});
+        const nargs = field(e, "node_args");
+        var nargs_text: []const u8 = "N/A";
+        if (nargs == .array and nargs.array.items.len > 0) nargs_text = try std.json.Stringify.valueAlloc(a, nargs, .{});
+        var tb: [64]u8 = undefined;
+        const online = std.mem.eql(u8, fstr(e, "status"), "online");
+        const rows = [_][]const []const u8{
+            &.{ "status", fstr(e, "status") },
+            &.{ "name", fstr(p, "name") },
+            &.{ "namespace", fstr(e, "namespace") },
+            &.{ "restarts", try std.fmt.allocPrint(a, "{d}", .{fint(e, "restart_time")}) },
+            &.{ "uptime", if (online) try since(a, now - fint(e, "pm_uptime")) else "0" },
+            &.{ "pid", try std.fmt.allocPrint(a, "{d}", .{fint(p, "pid")}) },
+            &.{ "script path", fstr(e, "pm_exec_path") },
+            &.{ "script args", args_text },
+            &.{ "error log path", fstr(e, "pm_err_log_path") },
+            &.{ "out log path", fstr(e, "pm_out_log_path") },
+            &.{ "pid path", fstr(e, "pm_pid_path") },
+            &.{ "interpreter", fstr(e, "exec_interpreter") },
+            &.{ "interpreter args", nargs_text },
+            &.{ "script id", try std.fmt.allocPrint(a, "{d}", .{fint(p, "pm_id")}) },
+            &.{ "exec cwd", fstr(e, "pm_cwd") },
+            &.{ "exec mode", "fork_mode" },
+            &.{ "watch & reload", "✘" },
+            &.{ "unstable restarts", try std.fmt.allocPrint(a, "{d}", .{fint(e, "unstable_restarts")}) },
+            &.{ "created at", if (fint(e, "created_at") > 0) try a.dupe(u8, timefmt.isoUtc(&tb, fint(e, "created_at"))) else "N/A" },
+        };
+        try table(out.w(), &.{}, &rows);
+    }
+}
+
+// ---------------------------------------------------------------- commands
+
+const Ctx = struct {
+    a: Allocator,
+    env: *const std.process.Environ.Map,
+    home: paths.Home,
+    cwd: []const u8,
+    p: Parsed,
+    out: *Out,
+
+    fn configCtx(x: Ctx) config.Context {
+        return .{ .cwd = x.cwd, .env = x.env, .home = x.home, .env_name = x.p.str("@env") };
+    }
+
+    fn client(x: Ctx) !Client {
+        return (try connect(x.a, x.home, true)).?;
+    }
+};
+
+const usage =
+    \\Usage: rtz <command> [options]
+    \\
+    \\Commands (as in pm2):
+    \\  start <script|config|name|id...>   start an app, or restart an existing one
+    \\  stop|restart|reload|delete <target...>
+    \\                                     target: id, name, namespace, all, or a config file
+    \\  list|ls|l|ps|status                list processes
+    \\  jlist|prettylist                   list processes as JSON
+    \\  describe|desc|show|info <target>   show one process
+    \\  logs [target] [--lines N] [--raw] [--nostream] [--out|--err]
+    \\  flush [target]                     empty log files
+    \\  reloadLogs                         reopen log files
+    \\  save|dump                          save the process list
+    \\  resurrect                          start the saved process list
+    \\  reset <target>                     reset restart counters
+    \\  sendSignal <signal> <target>       send a signal to processes
+    \\  pid [name]                         print pids
+    \\  ping                               ping the daemon, starting it if needed
+    \\  kill                               stop all processes and the daemon
+    \\
+    \\Start options: --name, --namespace, --interpreter, --interpreter-args, --cwd,
+    \\  --max-restarts, --min-uptime, --restart-delay, --exp-backoff-restart-delay,
+    \\  --kill-timeout, --max-memory-restart, --stop-exit-codes, --no-autorestart,
+    \\  --time, --log-date-format, -o/--output, -e/--error, -l/--log, -p/--pid,
+    \\  --merge-logs, --disable-logs, --env, --only, -f/--force, -- <script args>
+    \\
+    \\Files live in $RTZ_HOME (default ~/.rtz).
+    \\
+;
+
+pub fn run(a: Allocator, argv: []const []const u8, env: *const std.process.Environ.Map) !void {
+    if (argv.len == 0 or std.mem.eql(u8, argv[0], "help") or std.mem.eql(u8, argv[0], "-h") or std.mem.eql(u8, argv[0], "--help")) {
+        sys.writeAll(1, usage);
+        return;
+    }
+    const home = try paths.Home.init(a, env);
+    const cmd = argv[0];
+    if (std.mem.eql(u8, cmd, "-v") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
+        sys.writeAll(1, daemon.version ++ "\n");
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "__daemon")) return daemon.run(std.heap.c_allocator, home);
+
+    var cwd_buf: [4096]u8 = undefined;
+    const cwd = if (c.getcwd(&cwd_buf, cwd_buf.len)) |p| try a.dupe(u8, std.mem.span(@as([*:0]u8, @ptrCast(p)))) else "/";
+    var out: Out = .{ .aw = .init(a) };
+    defer out.flush();
+    const x: Ctx = .{ .a = a, .env = env, .home = home, .cwd = cwd, .p = try parseArgs(a, argv[1..]), .out = &out };
+    const pos = x.p.positional.items;
+
+    const eq = std.mem.eql;
+    if (eq(u8, cmd, "start")) return cmdStart(x);
+    if (eq(u8, cmd, "stop")) return cmdAction(x, "stop", "stopProcessId");
+    if (eq(u8, cmd, "restart")) return cmdAction(x, "restart", "restartProcessId");
+    if (eq(u8, cmd, "reload")) return cmdAction(x, "reload", "reloadProcessId");
+    if (eq(u8, cmd, "delete") or eq(u8, cmd, "del")) return cmdAction(x, "delete", "deleteProcessId");
+    if (eq(u8, cmd, "list") or eq(u8, cmd, "ls") or eq(u8, cmd, "l") or eq(u8, cmd, "ps") or eq(u8, cmd, "status")) {
+        var cl = try x.client();
+        return printList(a, &out, try cl.call("list", .{}), env);
+    }
+    if (eq(u8, cmd, "jlist") or eq(u8, cmd, "prettylist")) {
+        var cl = try x.client();
+        const list = try cl.call("list", .{});
+        try std.json.Stringify.value(list, .{ .whitespace = if (eq(u8, cmd, "jlist")) .minified else .indent_2 }, out.w());
+        try out.w().writeByte('\n');
+        return;
+    }
+    if (eq(u8, cmd, "describe") or eq(u8, cmd, "desc") or eq(u8, cmd, "show") or eq(u8, cmd, "info")) {
+        if (pos.len == 0) return printErr("missing required argument 'id'", .{});
+        var cl = try x.client();
+        return printDescribe(a, &out, try cl.call("describe", .{ .target = pos[0] }));
+    }
+    if (eq(u8, cmd, "logs") or eq(u8, cmd, "log")) return cmdLogs(x);
+    if (eq(u8, cmd, "flush")) {
+        var cl = try x.client();
+        const list = try cl.call("flush", .{ .target = if (pos.len > 0) pos[0] else "all" });
+        for (list.array.items) |p| {
+            const e = field(p, "pm2_env");
+            msg("Flushing {s}", .{fstr(e, "pm_out_log_path")});
+            msg("Flushing {s}", .{fstr(e, "pm_err_log_path")});
+        }
+        msg("Logs flushed", .{});
+        return;
+    }
+    if (eq(u8, cmd, "reloadLogs")) {
+        var cl = try x.client();
+        _ = try cl.call("reloadLogs", .{});
+        msg("Reloading all logs...", .{});
+        msg("All logs reloaded", .{});
+        return;
+    }
+    if (eq(u8, cmd, "save") or eq(u8, cmd, "dump")) {
+        var cl = try x.client();
+        msg("Saving current process list...", .{});
+        const path = try cl.call("save", .{});
+        msg("Successfully saved in {s}", .{if (path == .string) path.string else home.dump});
+        return;
+    }
+    if (eq(u8, cmd, "resurrect")) {
+        var cl = try x.client();
+        msg("Resurrecting", .{});
+        _ = try cl.call("resurrect", .{});
+        return printList(a, &out, try cl.call("list", .{}), env);
+    }
+    if (eq(u8, cmd, "reset")) {
+        if (pos.len == 0) return printErr("missing required argument 'name|id|all'", .{});
+        var cl = try x.client();
+        _ = try cl.call("reset", .{ .target = pos[0] });
+        msg("Resetting meta for process {s}", .{pos[0]});
+        return printList(a, &out, try cl.call("list", .{}), env);
+    }
+    if (eq(u8, cmd, "sendSignal")) {
+        if (pos.len < 2) return printErr("usage: rtz sendSignal <signal> <target>", .{});
+        var cl = try x.client();
+        const list = try cl.call("sendSignal", .{ .signal = pos[0], .target = pos[1] });
+        for (list.array.items) |p| msg("successfully sent signal {s} to process id {d}", .{ pos[0], fint(p, "pm_id") });
+        return;
+    }
+    if (eq(u8, cmd, "pid")) {
+        var cl = try x.client();
+        const list = try cl.call("list", .{});
+        for (list.array.items) |p| {
+            if (pos.len > 0 and !eq(u8, fstr(p, "name"), pos[0])) continue;
+            try out.w().print("{d}\n", .{fint(p, "pid")});
+        }
+        return;
+    }
+    if (eq(u8, cmd, "ping")) {
+        var cl = try x.client();
+        _ = try cl.call("ping", .{});
+        try out.w().writeAll("{ msg: 'pong' }\n");
+        return;
+    }
+    if (eq(u8, cmd, "kill")) {
+        var cl = (try connect(a, home, false)) orelse {
+            msg("RTZ daemon is not running", .{});
+            return;
+        };
+        _ = try cl.call("kill", .{});
+        // The daemon closes the socket once it has exited.
+        while (try cl.readMessage()) |_| {}
+        msg("[v] All Applications Stopped", .{});
+        msg("[v] RTZ Daemon Stopped", .{});
+        return;
+    }
+    return printErr("unknown command '{s}'. Run `rtz help`.", .{cmd});
+}
+
+fn isNumber(s: []const u8) bool {
+    _ = std.fmt.parseInt(u32, s, 10) catch return false;
+    return true;
+}
+
+fn appOptions(x: Ctx, script: []const u8) !ObjectMap {
+    var obj: ObjectMap = .empty;
+    var it = x.p.opts.iterator();
+    while (it.next()) |e| if (e.key_ptr.*[0] != '@') try obj.put(x.a, e.key_ptr.*, e.value_ptr.*);
+    try obj.put(x.a, "script", .{ .string = script });
+    if (x.p.script_args) |sa| {
+        var arr: std.json.Array = .init(x.a);
+        for (sa) |s| try arr.append(.{ .string = s });
+        try obj.put(x.a, "args", .{ .array = arr });
+    }
+    return obj;
+}
+
+fn resolveOrReport(x: Ctx, obj: ObjectMap) !app.AppConfig {
+    return config.resolve(x.a, obj, x.configCtx()) catch |e| switch (e) {
+        error.Invalid => printErr("{s}", .{config.err_msg}),
+        else => e,
+    };
+}
+
+fn reportIds(action: []const u8, target: []const u8, list: Value) void {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (list.array.items, 0..) |p, i| w.print("{s}{d}", .{ if (i > 0) ", " else "", fint(p, "pm_id") }) catch {};
+    msg("Applying action {s} on app [{s}](ids: [ {s} ])", .{ action, target, w.buffered() });
+    for (list.array.items) |p| msg("[{s}]({d}) ✓", .{ fstr(p, "name"), fint(p, "pm_id") });
+}
+
+fn cmdStart(x: Ctx) !void {
+    const pos = x.p.positional.items;
+    if (pos.len == 0) {
+        // pm2 falls back to ecosystem.config.js in the current directory.
+        for ([_][]const u8{ "ecosystem.config.js", "ecosystem.config.cjs", "ecosystem.json" }) |f| {
+            const full = try std.fs.path.join(x.a, &.{ x.cwd, f });
+            if (sys.exists(try sys.dupeZ(x.a, full))) return startConfig(x, f, "start");
+        }
+        return printErr("missing required argument 'name|namespace|file|ecosystem|id'", .{});
+    }
+    var cl = try x.client();
+    for (pos) |target| {
+        if (config.isConfigFile(target)) {
+            try startConfig(x, target, "start");
+            continue;
+        }
+        const list = try cl.call("list", .{});
+        const looks_like_script = std.mem.indexOfScalar(u8, target, '/') != null or std.fs.path.extension(target).len > 0;
+        if (isNumber(target) or (!looks_like_script and existsTarget(list, target))) {
+            const res = try cl.call("restart", .{ .target = target });
+            reportIds("restartProcessId", target, res);
+            msg("Process successfully started", .{});
+            continue;
+        }
+        const cfg = try resolveOrReport(x, try appOptions(x, target));
+        var managed: ?Value = null;
+        for (list.array.items) |p| {
+            const e = field(p, "pm2_env");
+            if (std.mem.eql(u8, fstr(e, "pm_exec_path"), cfg.pm_exec_path) and std.mem.eql(u8, fstr(p, "name"), cfg.name)) managed = p;
+        }
+        if (managed) |p| {
+            const status = fstr(field(p, "pm2_env"), "status");
+            if (std.mem.eql(u8, status, "stopped") or std.mem.eql(u8, status, "stopping") or std.mem.eql(u8, status, "errored")) {
+                const res = try cl.call("restart", .{ .target = try std.fmt.allocPrint(x.a, "{d}", .{fint(p, "pm_id")}) });
+                reportIds("restartProcessId", cfg.name, res);
+                msg("Process successfully started", .{});
+                continue;
+            }
+            if (!x.p.has("@force")) return printErr("Script already launched, add -f option to force re-execution", .{});
+        }
+        msg("Starting {s} in fork_mode (1 instance)", .{cfg.pm_exec_path});
+        _ = try cl.call("start", .{ .config = cfg });
+        msg("Done.", .{});
+    }
+    if (!x.p.has("@silent")) try printList(x.a, x.out, try cl.call("list", .{}), x.env);
+}
+
+fn existsTarget(list: Value, target: []const u8) bool {
+    if (std.mem.eql(u8, target, "all")) return list.array.items.len > 0;
+    for (list.array.items) |p| {
+        if (std.mem.eql(u8, fstr(p, "name"), target)) return true;
+        if (std.mem.eql(u8, fstr(field(p, "pm2_env"), "namespace"), target)) return true;
+    }
+    return false;
+}
+
+/// start/restart/reload/stop/delete with an ecosystem file.
+fn startConfig(x: Ctx, file: []const u8, action: []const u8) !void {
+    const root = config.loadFile(x.a, file, x.configCtx()) catch |e| switch (e) {
+        error.Invalid => return printErr("{s}", .{config.err_msg}),
+        else => return e,
+    };
+    const apps = config.appsOf(root) catch return printErr("{s}", .{config.err_msg});
+    var only: ?[]const u8 = x.p.str("@only");
+    var cl = try x.client();
+    const list = try cl.call("list", .{});
+    const eq = std.mem.eql;
+    for (apps) |entry| {
+        if (entry != .object) return printErr("each app must be an object", .{});
+        var obj = entry.object;
+        // CLI options apply on top of the file, as in pm2.
+        var it = x.p.opts.iterator();
+        while (it.next()) |e| if (e.key_ptr.*[0] != '@') try obj.put(x.a, e.key_ptr.*, e.value_ptr.*);
+        const cfg = try resolveOrReport(x, obj);
+        if (only) |o| {
+            var keep = false;
+            var names = std.mem.tokenizeAny(u8, o, ", ");
+            while (names.next()) |n| keep = keep or eq(u8, n, cfg.name);
+            if (!keep) continue;
+        }
+        const running = existsTarget(list, cfg.name);
+        if (eq(u8, action, "stop") or eq(u8, action, "delete")) {
+            if (!running) {
+                config.warn("Process {s} not found", .{cfg.name});
+                continue;
+            }
+            const res = try cl.call(action, .{ .target = cfg.name });
+            reportIds(if (eq(u8, action, "stop")) "stopProcessId" else "deleteProcessId", cfg.name, res);
+        } else if (running) {
+            const res = try cl.call("restart", .{ .target = cfg.name, .config = cfg });
+            reportIds(if (eq(u8, action, "reload")) "reloadProcessId" else "restartProcessId", cfg.name, res);
+        } else {
+            if (!eq(u8, action, "start")) config.warn("Applications {s} not running, starting...", .{cfg.name});
+            _ = try cl.call("start", .{ .config = cfg });
+            msg("App [{s}] launched (1 instances)", .{cfg.name});
+        }
+    }
+    only = null;
+    try printList(x.a, x.out, try cl.call("list", .{}), x.env);
+}
+
+fn cmdAction(x: Ctx, method: []const u8, action: []const u8) !void {
+    const pos = x.p.positional.items;
+    if (pos.len == 0) return printErr("missing required argument 'id|name|namespace|all|json|stdin'", .{});
+    var cl = try x.client();
+    for (pos) |target| {
+        if (config.isConfigFile(target)) {
+            try startConfig(x, target, method);
+            return;
+        }
+        const res = try cl.call(method, .{ .target = target });
+        reportIds(action, target, res);
+    }
+    try printList(x.a, x.out, try cl.call("list", .{}), x.env);
+}
+
+/// The last `n` lines of a file.
+fn tail(a: Allocator, path: []const u8, n: usize) ![]const u8 {
+    const z = try sys.dupeZ(a, path);
+    const fd = c.open(z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return "";
+    defer sys.close(fd);
+    const size = c.lseek(fd, 0, c.SEEK.END);
+    if (size <= 0) return "";
+    const want: usize = @intCast(@min(size, @as(c.off_t, @intCast(@max(n, 1) * 4096))));
+    _ = c.lseek(fd, size - @as(c.off_t, @intCast(want)), c.SEEK.SET);
+    const buf = try a.alloc(u8, want);
+    var got: usize = 0;
+    while (got < want) {
+        const r = c.read(fd, buf[got..].ptr, want - got);
+        if (r <= 0) break;
+        got += @intCast(r);
+    }
+    var data = buf[0..got];
+    if (data.len > 0 and data[data.len - 1] == '\n') data = data[0 .. data.len - 1];
+    var count: usize = 0;
+    var i = data.len;
+    while (i > 0) : (i -= 1) {
+        if (data[i - 1] == '\n') {
+            count += 1;
+            if (count == n) return data[i..];
+        }
+    }
+    return data;
+}
+
+fn cmdLogs(x: Ctx) !void {
+    const pos = x.p.positional.items;
+    const target = if (pos.len > 0) pos[0] else "all";
+    const lines = if (x.p.str("@lines")) |l| std.fmt.parseInt(usize, l, 10) catch return printErr("invalid --lines {s}", .{l}) else 15;
+    const raw = x.p.has("@raw");
+    const want_out = !x.p.has("@err");
+    const want_err = !x.p.has("@out");
+    var cl = try x.client();
+    const procs = if (std.mem.eql(u8, target, "all")) try cl.call("list", .{}) else try cl.call("describe", .{ .target = target });
+
+    var name_w: usize = 0;
+    for (procs.array.items) |p| name_w = @max(name_w, fstr(p, "name").len);
+    if (!raw and lines > 0) {
+        try x.out.w().print("[TAILING] Tailing last {d} lines for [{s}] process{s} (change the value with --lines option)\n", .{ lines, target, if (std.mem.eql(u8, target, "all")) "es" else "" });
+    }
+    for (procs.array.items) |p| {
+        const e = field(p, "pm2_env");
+        for ([_]struct { bool, []const u8 }{ .{ want_out, "pm_out_log_path" }, .{ want_err, "pm_err_log_path" } }) |s| {
+            if (!s[0] or lines == 0) continue;
+            const path = fstr(e, s[1]);
+            if (!raw) try x.out.w().print("{s} last {d} lines:\n", .{ path, lines });
+            const text = try tail(x.a, path, lines);
+            if (text.len == 0) continue;
+            var it = std.mem.splitScalar(u8, text, '\n');
+            while (it.next()) |line| try writeLogLine(x.out.w(), raw, fint(p, "pm_id"), fstr(p, "name"), name_w, line);
+        }
+    }
+    x.out.flush();
+    if (x.p.has("@nostream")) return;
+
+    var ids: std.ArrayList(i64) = .empty;
+    for (procs.array.items) |p| try ids.append(x.a, fint(p, "pm_id"));
+    _ = try cl.call("subscribe", .{});
+    var partial: std.ArrayList(u8) = .empty;
+    while (try cl.readMessage()) |ev| {
+        if (!std.mem.eql(u8, fstr(ev, "event"), "log")) continue;
+        const id = fint(ev, "pm_id");
+        if (!std.mem.eql(u8, target, "all") and std.mem.indexOfScalar(i64, ids.items, id) == null) continue;
+        const is_err = std.mem.eql(u8, fstr(ev, "stream"), "err");
+        if ((is_err and !want_err) or (!is_err and !want_out)) continue;
+        partial.clearRetainingCapacity();
+        try partial.appendSlice(x.a, fstr(ev, "data"));
+        var data = partial.items;
+        if (data.len > 0 and data[data.len - 1] == '\n') data = data[0 .. data.len - 1];
+        var it = std.mem.splitScalar(u8, data, '\n');
+        while (it.next()) |line| try writeLogLine(x.out.w(), raw, id, fstr(ev, "name"), @max(name_w, fstr(ev, "name").len), line);
+        x.out.flush();
+    }
+}
+
+fn writeLogLine(w: *std.Io.Writer, raw: bool, id: i64, name: []const u8, name_w: usize, line: []const u8) !void {
+    if (!raw) {
+        try w.print("{d}|{s}", .{ id, name });
+        for (name.len..name_w) |_| try w.writeByte(' ');
+        try w.writeAll(" | ");
+    }
+    try w.writeAll(line);
+    try w.writeByte('\n');
+}
+
+test "parseArgs maps pm2 options and script args" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try parseArgs(a, &.{ "app.js", "-n", "web", "--max-restarts=3", "--no-autorestart", "--time", "--stop-exit-codes", "0,2", "--", "--port", "80" });
+    try std.testing.expectEqualStrings("app.js", p.positional.items[0]);
+    try std.testing.expectEqualStrings("web", p.str("name").?);
+    try std.testing.expectEqualStrings("3", p.str("max_restarts").?);
+    try std.testing.expect(!p.opts.get("autorestart").?.bool);
+    try std.testing.expect(p.has("time"));
+    try std.testing.expectEqual(@as(usize, 2), p.opts.get("stop_exit_codes").?.array.items.len);
+    try std.testing.expectEqualStrings("--port", p.script_args.?[0]);
+    try std.testing.expectError(error.Reported, parseArgs(a, &.{"--bogus"}));
+}
+
+test "pm2 number formatting" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("59s", try since(a, 59_999));
+    try std.testing.expectEqualStrings("2m", try since(a, 150_000));
+    try std.testing.expectEqualStrings("3D", try since(a, 3 * 86_400_000 + 5));
+    try std.testing.expectEqualStrings("0b", try bytes(a, 0));
+    try std.testing.expectEqualStrings("512b", try bytes(a, 512));
+    try std.testing.expectEqualStrings("1.5kb", try bytes(a, 1536));
+    try std.testing.expectEqualStrings("30.0mb", try bytes(a, 30 * 1024 * 1024));
+}

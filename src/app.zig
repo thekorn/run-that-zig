@@ -1,0 +1,143 @@
+//! The resolved application config the client sends to the daemon and the
+//! daemon stores in its dump. Field names follow pm2's `pm2_env` so `jlist`
+//! output and dump files look like pm2's.
+const std = @import("std");
+
+pub const Status = enum {
+    launching,
+    online,
+    stopping,
+    stopped,
+    errored,
+    @"waiting restart",
+};
+
+pub const AppConfig = struct {
+    name: []const u8,
+    namespace: []const u8 = "default",
+    pm_exec_path: []const u8,
+    pm_cwd: []const u8,
+    /// Absolute interpreter path, or "none" to execute pm_exec_path directly.
+    exec_interpreter: []const u8 = "none",
+    node_args: []const []const u8 = &.{},
+    args: []const []const u8 = &.{},
+    env: std.json.ArrayHashMap([]const u8) = .{},
+    autorestart: bool = true,
+    max_restarts: u32 = 16,
+    min_uptime: u64 = 1000,
+    restart_delay: u64 = 0,
+    exp_backoff_restart_delay: u64 = 0,
+    kill_timeout: u64 = 1600,
+    kill_signal: []const u8 = "SIGINT",
+    stop_exit_codes: []const i64 = &.{},
+    /// Bytes of RSS above which the worker restarts the process; 0 disables.
+    max_memory_restart: u64 = 0,
+    log_date_format: ?[]const u8 = null,
+    merge_logs: bool = false,
+    disable_logs: bool = false,
+    /// Log and pid paths; null means the daemon picks pm2's default under
+    /// RTZ_HOME. "/dev/null" disables a stream.
+    pm_out_log_path: ?[]const u8 = null,
+    pm_err_log_path: ?[]const u8 = null,
+    /// Combined out+err log (pm2's `log_file`); null means none.
+    pm_log_path: ?[]const u8 = null,
+    pm_pid_path: ?[]const u8 = null,
+};
+
+/// Parses durations the way pm2 accepts them: plain milliseconds, or a number
+/// with ms, s, m or h.
+pub fn parseDuration(s: []const u8) !u64 {
+    const t = std.mem.trim(u8, s, " ");
+    const units = [_]struct { []const u8, u64 }{ .{ "ms", 1 }, .{ "s", 1000 }, .{ "m", 60_000 }, .{ "h", 3_600_000 } };
+    for (units) |u| {
+        if (t.len > u[0].len and std.mem.endsWith(u8, t, u[0])) {
+            const num = t[0 .. t.len - u[0].len];
+            if (std.fmt.parseInt(u64, num, 10)) |n| return n * u[1] else |_| {}
+        }
+    }
+    return std.fmt.parseInt(u64, t, 10);
+}
+
+/// Parses pm2 memory sizes: bytes, or a number with K, M or G (case-insensitive).
+pub fn parseSize(s: []const u8) !u64 {
+    const t = std.mem.trim(u8, s, " ");
+    if (t.len == 0) return error.InvalidCharacter;
+    const mult: u64 = switch (std.ascii.toUpper(t[t.len - 1])) {
+        'K' => 1024,
+        'M' => 1024 * 1024,
+        'G' => 1024 * 1024 * 1024,
+        else => return std.fmt.parseInt(u64, t, 10),
+    };
+    return mult * try std.fmt.parseInt(u64, t[0 .. t.len - 1], 10);
+}
+
+/// Splits a command-line string into words, honouring single and double
+/// quotes and backslash escapes, like a shell without expansion.
+pub fn splitArgs(gpa: std.mem.Allocator, s: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var cur: std.ArrayList(u8) = .empty;
+    var in_word = false;
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (quote != 0) {
+            if (ch == quote) {
+                quote = 0;
+            } else if (ch == '\\' and quote == '"' and i + 1 < s.len) {
+                i += 1;
+                try cur.append(gpa, s[i]);
+            } else try cur.append(gpa, ch);
+        } else if (ch == '\'' or ch == '"') {
+            quote = ch;
+            in_word = true;
+        } else if (ch == '\\' and i + 1 < s.len) {
+            i += 1;
+            try cur.append(gpa, s[i]);
+            in_word = true;
+        } else if (std.ascii.isWhitespace(ch)) {
+            if (in_word) try out.append(gpa, try cur.toOwnedSlice(gpa));
+            in_word = false;
+        } else {
+            try cur.append(gpa, ch);
+            in_word = true;
+        }
+    }
+    if (in_word) try out.append(gpa, try cur.toOwnedSlice(gpa));
+    return out.toOwnedSlice(gpa);
+}
+
+test "durations and sizes" {
+    try std.testing.expectEqual(@as(u64, 1500), try parseDuration("1500"));
+    try std.testing.expectEqual(@as(u64, 250), try parseDuration("250ms"));
+    try std.testing.expectEqual(@as(u64, 5000), try parseDuration("5s"));
+    try std.testing.expectEqual(@as(u64, 120_000), try parseDuration("2m"));
+    try std.testing.expectError(error.InvalidCharacter, parseDuration("5x"));
+    try std.testing.expectEqual(@as(u64, 300 * 1024 * 1024), try parseSize("300M"));
+    try std.testing.expectEqual(@as(u64, 2048), try parseSize("2k"));
+    try std.testing.expectEqual(@as(u64, 4096), try parseSize("4096"));
+}
+
+test "splitArgs honours quotes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const got = try splitArgs(arena.allocator(), "--port 80  'a b' \"c \\\"d\\\"\" e\\ f ''");
+    const want = [_][]const u8{ "--port", "80", "a b", "c \"d\"", "e f", "" };
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+}
+
+test "config survives a JSON round trip" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg: AppConfig = .{ .name = "web", .pm_exec_path = "/bin/sleep", .pm_cwd = "/", .args = &.{"10"}, .max_restarts = 3 };
+    try cfg.env.map.put(a, "PORT", "8080");
+    const text = try std.json.Stringify.valueAlloc(a, cfg, .{});
+    const back = try std.json.parseFromSliceLeaky(AppConfig, a, text, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings("web", back.name);
+    try std.testing.expectEqual(@as(u32, 3), back.max_restarts);
+    try std.testing.expectEqualStrings("10", back.args[0]);
+    try std.testing.expectEqualStrings("8080", back.env.map.get("PORT").?);
+    try std.testing.expect(back.pm_out_log_path == null);
+}

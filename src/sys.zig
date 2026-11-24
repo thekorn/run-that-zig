@@ -1,0 +1,243 @@
+//! Thin wrappers over libc used by both the daemon and the client. The daemon
+//! is a single-threaded poll() loop, so everything here is plain blocking or
+//! non-blocking POSIX calls without std.Io.
+const std = @import("std");
+const c = std.c;
+
+pub const fd_t = c.fd_t;
+pub const pid_t = c.pid_t;
+
+pub const Error = error{ SysCall, OutOfMemory };
+
+pub fn errno() c.E {
+    return @fromBackingInt(@intCast(c._errno().*));
+}
+
+pub fn realtimeMs() i64 {
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(.REALTIME, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
+pub fn monotonicMs() i64 {
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
+pub fn sleepMs(ms: u64) void {
+    var ts: c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+    while (c.nanosleep(&ts, &ts) != 0 and errno() == .INTR) {}
+}
+
+pub fn close(fd: fd_t) void {
+    if (fd >= 0) _ = c.close(fd);
+}
+
+/// Writes all bytes to a blocking descriptor, retrying on EINTR.
+pub fn writeAll(fd: fd_t, bytes: []const u8) void {
+    var rest = bytes;
+    while (rest.len > 0) {
+        const n = c.write(fd, rest.ptr, rest.len);
+        if (n < 0) {
+            if (errno() == .INTR) continue;
+            return;
+        }
+        rest = rest[@intCast(n)..];
+    }
+}
+
+pub fn exists(path: [:0]const u8) bool {
+    return c.access(path.ptr, 0) == 0;
+}
+
+pub fn isExecutable(path: [:0]const u8) bool {
+    if (c.access(path.ptr, 1) != 0) return false;
+    // Directories are "executable" too; std.c has no stat() on Linux.
+    const fd = c.open(path.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+    if (fd >= 0) {
+        close(fd);
+        return false;
+    }
+    return true;
+}
+
+pub fn mkdirP(gpa: std.mem.Allocator, path: []const u8) !void {
+    var i: usize = 1;
+    while (i <= path.len) : (i += 1) {
+        if (i == path.len or path[i] == '/') {
+            const sub = try dupeZ(gpa, path[0..i]);
+            defer gpa.free(sub);
+            if (c.mkdir(sub.ptr, 0o755) != 0 and errno() != .EXIST) return error.SysCall;
+        }
+    }
+}
+
+pub fn openAppend(path: [:0]const u8) fd_t {
+    return c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c_uint, 0o644));
+}
+
+pub fn readFileAlloc(gpa: std.mem.Allocator, path: []const u8, max: usize) ![]u8 {
+    const z = try dupeZ(gpa, path);
+    defer gpa.free(z);
+    const fd = c.open(z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return error.FileNotFound;
+    defer close(fd);
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    var buf: [16384]u8 = undefined;
+    while (true) {
+        const n = c.read(fd, &buf, buf.len);
+        if (n < 0) {
+            if (errno() == .INTR) continue;
+            return error.SysCall;
+        }
+        if (n == 0) break;
+        try list.appendSlice(gpa, buf[0..@intCast(n)]);
+        if (list.items.len > max) return error.FileTooBig;
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+/// Writes a file through a temporary sibling and rename(), so readers never
+/// see a half-written dump.
+pub fn writeFileAtomic(gpa: std.mem.Allocator, path: []const u8, data: []const u8) !void {
+    const tmp = try std.fmt.allocPrintSentinel(gpa, "{s}.tmp", .{path}, 0);
+    defer gpa.free(tmp);
+    const dst = try dupeZ(gpa, path);
+    defer gpa.free(dst);
+    const fd = c.open(tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c_uint, 0o644));
+    if (fd < 0) return error.SysCall;
+    writeAll(fd, data);
+    close(fd);
+    if (c.rename(tmp.ptr, dst.ptr) != 0) return error.SysCall;
+}
+
+pub fn setNonBlocking(fd: fd_t) void {
+    const fl = c.fcntl(fd, c.F.GETFL);
+    _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+}
+
+pub fn unixAddr(path: []const u8) !c.sockaddr.un {
+    var addr: c.sockaddr.un = .{ .path = undefined };
+    if (path.len >= addr.path.len) return error.NameTooLong;
+    @memset(&addr.path, 0);
+    @memcpy(addr.path[0..path.len], path);
+    return addr;
+}
+
+/// Connects to a unix stream socket; returns null when nothing listens there.
+pub fn connectUnix(path: []const u8) !?fd_t {
+    const addr = try unixAddr(path);
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
+    if (fd < 0) return error.SysCall;
+    if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) {
+        close(fd);
+        return null;
+    }
+    return fd;
+}
+
+pub fn listenUnix(path: []const u8) !fd_t {
+    const addr = try unixAddr(path);
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC | c.SOCK.NONBLOCK, 0);
+    if (fd < 0) return error.SysCall;
+    errdefer close(fd);
+    if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) return error.SysCall;
+    if (c.listen(fd, 64) != 0) return error.SysCall;
+    return fd;
+}
+
+/// Finds an executable by name the way a shell does, using the given PATH.
+/// Names containing a slash are returned as-is when executable.
+pub fn which(gpa: std.mem.Allocator, name: []const u8, path_env: ?[]const u8) !?[]u8 {
+    if (name.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) {
+        const z = try dupeZ(gpa, name);
+        defer gpa.free(z);
+        return if (isExecutable(z)) try gpa.dupe(u8, name) else null;
+    }
+    var it = std.mem.splitScalar(u8, path_env orelse "/usr/local/bin:/usr/bin:/bin", ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        const full = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, name }, 0);
+        if (isExecutable(full)) {
+            const out = try gpa.dupe(u8, full);
+            gpa.free(full);
+            return out;
+        }
+        gpa.free(full);
+    }
+    return null;
+}
+
+pub extern "c" var environ: [*:null]?[*:0]u8;
+
+pub fn toArgv(a: std.mem.Allocator, args: []const []const u8) ![*:null]const ?[*:0]const u8 {
+    const argv = try a.allocSentinel(?[*:0]const u8, args.len, null);
+    for (args, argv) |s, *d| d.* = try dupeZ(a, s);
+    return argv.ptr;
+}
+
+/// Runs argv[0] (an absolute path) and returns its stdout; fails on a
+/// non-zero exit.
+pub fn captureOutput(a: std.mem.Allocator, args: []const []const u8) ![]u8 {
+    const argv = try toArgv(a, args);
+    var p: [2]fd_t = undefined;
+    if (c.pipe2(&p, .{ .CLOEXEC = true }) != 0) return error.SysCall;
+    const pid = c.fork();
+    if (pid < 0) return error.SysCall;
+    if (pid == 0) {
+        _ = c.dup2(p[1], 1);
+        _ = c.execve(argv[0].?, argv, @ptrCast(environ));
+        c._exit(127);
+    }
+    close(p[1]);
+    var list: std.ArrayList(u8) = .empty;
+    var buf: [16384]u8 = undefined;
+    while (true) {
+        const n = c.read(p[0], &buf, buf.len);
+        if (n < 0 and errno() == .INTR) continue;
+        if (n <= 0) break;
+        try list.appendSlice(a, buf[0..@intCast(n)]);
+    }
+    close(p[0]);
+    var st: c_int = 0;
+    while (c.waitpid(pid, &st, 0) < 0 and errno() == .INTR) {}
+    const s: u32 = @bitCast(st);
+    if (!c.W.IFEXITED(s) or c.W.EXITSTATUS(s) != 0) return error.CommandFailed;
+    return list.items;
+}
+
+pub fn signalFromName(name: []const u8) ?c.SIG {
+    const n = if (std.ascii.startsWithIgnoreCase(name, "SIG")) name[3..] else name;
+    if (std.fmt.parseInt(u32, n, 10)) |num| {
+        if (num == 0 or num > 64) return null;
+        return @fromBackingInt(@intCast(num));
+    } else |_| {}
+    const info = @typeInfo(c.SIG).@"enum";
+    inline for (info.field_names, info.field_values) |fname, fval| {
+        if (std.ascii.eqlIgnoreCase(n, fname)) return @fromBackingInt(@intCast(fval));
+    }
+    return null;
+}
+
+pub fn signalName(sig: u32) []const u8 {
+    const info = @typeInfo(c.SIG).@"enum";
+    inline for (info.field_names, info.field_values) |fname, fval| {
+        if (fval == sig) return "SIG" ++ fname;
+    }
+    return "SIG?";
+}
+
+test "signal names round trip" {
+    try std.testing.expectEqual(c.SIG.INT, signalFromName("SIGINT").?);
+    try std.testing.expectEqual(c.SIG.USR2, signalFromName("usr2").?);
+    try std.testing.expectEqual(c.SIG.KILL, signalFromName("9").?);
+    try std.testing.expect(signalFromName("SIGNOPE") == null);
+    try std.testing.expectEqualStrings("SIGTERM", signalName(15));
+}
+
+pub fn dupeZ(a: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    return a.dupeSentinel(u8, s, 0);
+}
