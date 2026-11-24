@@ -1,9 +1,15 @@
-//! pm2's watch mode on Linux inotify: watches an app's paths recursively
-//! and reports changes that `ignore_watch` does not exclude.
+//! pm2's watch mode: watches an app's paths recursively and reports changes
+//! that `ignore_watch` does not exclude. Linux uses inotify; macOS uses
+//! kqueue, which needs an open descriptor per watched file and directory and
+//! reports only that a directory changed, so directory listings are kept and
+//! compared to find out which entry did.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = std.c;
 const linux = std.os.linux;
 const sys = @import("sys.zig");
+
+const darwin = builtin.os.tag.isDarwin();
 
 const Allocator = std.mem.Allocator;
 
@@ -12,9 +18,17 @@ const mask: u32 = linux.IN.CREATE | linux.IN.DELETE | linux.IN.CLOSE_WRITE |
 
 pub const Watcher = struct {
     arena: std.heap.ArenaAllocator,
+    /// The inotify or kqueue descriptor that poll() waits on.
     fd: c.fd_t,
-    /// Watch descriptor to the absolute path it watches.
-    paths: std.AutoHashMapUnmanaged(i32, []const u8) = .empty,
+    /// Watch descriptor (inotify) or open descriptor (kqueue) to the absolute
+    /// path it watches.
+    paths: std.AutoHashMapUnmanaged(i32, [:0]const u8) = .empty,
+    /// kqueue only: the entry names of each watched directory, keyed like
+    /// paths, with the scan that last saw them.
+    entries: std.AutoHashMapUnmanaged(i32, std.array_hash_map.String(u32)) = .empty,
+    /// kqueue only: absolute path to its descriptor in paths.
+    watched: std.StringHashMapUnmanaged(i32) = .empty,
+    scan: u32 = 0,
     /// Relative paths are matched against ignore patterns from here.
     base: []const u8,
     /// null means pm2's default: dotfiles and node_modules.
@@ -24,8 +38,9 @@ pub const Watcher = struct {
     last_change: std.ArrayList(u8) = .empty,
 
     pub fn create(gpa: Allocator, base: []const u8, roots: []const []const u8, ignore: ?[]const []const u8, quiet: []const []const u8) !*Watcher {
-        const fd = c.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
+        const fd = if (darwin) c.kqueue() else c.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
         if (fd < 0) return error.SysCall;
+        if (darwin) sys.setCloexec(fd);
         const w = try gpa.create(Watcher);
         w.* = .{ .arena = .init(gpa), .fd = fd, .base = base, .ignore = ignore, .quiet = quiet };
         errdefer w.destroy(gpa);
@@ -35,6 +50,10 @@ pub const Watcher = struct {
     }
 
     pub fn destroy(w: *Watcher, gpa: Allocator) void {
+        if (darwin) {
+            var it = w.paths.keyIterator();
+            while (it.next()) |fd| sys.close(fd.*);
+        }
         sys.close(w.fd);
         w.arena.deinit();
         gpa.destroy(w);
@@ -55,6 +74,7 @@ pub const Watcher = struct {
     /// Watches `path` and, if it is a directory, everything below it that is
     /// not ignored. Symlinked directories are not followed.
     fn addTree(w: *Watcher, path: []const u8) !void {
+        if (darwin) return w.addTreeKqueue(path);
         const a = w.arena.allocator();
         if (w.ignored(path)) return;
         const z = try sys.dupeZ(a, path);
@@ -80,6 +100,7 @@ pub const Watcher = struct {
     /// Reads all pending events. Returns the path of a change that is not
     /// ignored, relative to the app's cwd, or null.
     pub fn drain(w: *Watcher) ?[]const u8 {
+        if (darwin) return w.drainKqueue();
         var changed: ?[]const u8 = null;
         var buf: [16384]u8 align(@alignOf(linux.inotify_event)) = undefined;
         while (true) {
@@ -110,6 +131,119 @@ pub const Watcher = struct {
                     changed = w.last_change.items;
                 }
             }
+        }
+        return changed;
+    }
+
+    // ------------------------------------------------------------- kqueue
+
+    const vnode_events = c.NOTE.DELETE | c.NOTE.WRITE | c.NOTE.EXTEND | c.NOTE.ATTRIB | c.NOTE.RENAME | c.NOTE.REVOKE;
+
+    /// Watches `path` and, if it is a directory, the files and directories
+    /// below it that are not ignored. Symlinks are not followed.
+    fn addTreeKqueue(w: *Watcher, path: []const u8) Allocator.Error!void {
+        const a = w.arena.allocator();
+        if (w.ignored(path) or w.watched.contains(path)) return;
+        const z = try sys.dupeZ(a, path);
+        const fd = c.open(z.ptr, .{ .EVTONLY = true, .CLOEXEC = true });
+        if (fd < 0) return;
+        const change: c.Kevent = .{
+            .ident = @intCast(fd),
+            .filter = c.EVFILT.VNODE,
+            .flags = c.EV.ADD | c.EV.CLEAR,
+            .fflags = vnode_events,
+            .data = 0,
+            .udata = 0,
+        };
+        if (c.kevent(w.fd, (&change)[0..1], 1, &.{}, 0, null) != 0) {
+            sys.close(fd);
+            return;
+        }
+        try w.paths.put(a, fd, z);
+        try w.watched.put(a, z, fd);
+        const dir = c.opendir(z.ptr) orelse return;
+        _ = c.closedir(dir);
+        try w.entries.put(a, fd, .empty);
+        _ = try w.rescan(fd);
+    }
+
+    fn forget(w: *Watcher, fd: i32) void {
+        const path = w.paths.get(fd) orelse return;
+        _ = w.watched.remove(path);
+        _ = w.paths.remove(fd);
+        _ = w.entries.remove(fd);
+        sys.close(fd);
+    }
+
+    /// Lists a watched directory again, watches entries that are new, and
+    /// returns the first new or removed entry that is not ignored.
+    fn rescan(w: *Watcher, fd: i32) Allocator.Error!?[]const u8 {
+        const a = w.arena.allocator();
+        const path = w.paths.get(fd).?;
+        const names = w.entries.getPtr(fd).?;
+        w.scan += 1;
+        var changed: ?[]const u8 = null;
+        // Watched after the scan: watching a directory adds to entries, which
+        // would move `names`.
+        var todo: std.ArrayList([]const u8) = .empty;
+        const dir = c.opendir(path.ptr) orelse return null;
+        defer _ = c.closedir(dir);
+        while (c.readdir(dir)) |ent| {
+            const name = std.mem.sliceTo(&ent.name, 0);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            const child = try std.fmt.allocPrint(a, "{s}/{s}", .{ path, name });
+            if (names.getPtr(name)) |seen| {
+                seen.* = w.scan;
+                // A file replaced by rename keeps its name but needs a new watch.
+                if (ent.type == c.DT.REG and !w.watched.contains(child)) try todo.append(a, child);
+                continue;
+            }
+            try names.put(a, try a.dupe(u8, name), w.scan);
+            if (w.ignored(child)) continue;
+            if (changed == null) changed = child;
+            if (ent.type == c.DT.DIR or ent.type == c.DT.REG or ent.type == c.DT.UNKNOWN) try todo.append(a, child);
+        }
+        var i = names.count();
+        while (i > 0) {
+            i -= 1;
+            if (names.values()[i] == w.scan) continue;
+            const child = try std.fmt.allocPrint(a, "{s}/{s}", .{ path, names.keys()[i] });
+            names.swapRemoveAt(i);
+            if (changed == null and !w.ignored(child)) changed = child;
+        }
+        for (todo.items) |child| try w.addTreeKqueue(child);
+        return changed;
+    }
+
+    fn drainKqueue(w: *Watcher) ?[]const u8 {
+        var changed: ?[]const u8 = null;
+        var events: [64]c.Kevent = undefined;
+        const now: c.timespec = .{ .sec = 0, .nsec = 0 };
+        while (true) {
+            const n = c.kevent(w.fd, &.{}, 0, &events, events.len, &now);
+            if (n <= 0) break;
+            for (events[0..@intCast(n)]) |ev| {
+                const fd: i32 = @intCast(ev.ident);
+                const path = w.paths.get(fd) orelse continue;
+                var hit: ?[]const u8 = null;
+                if (w.entries.contains(fd)) {
+                    if (ev.fflags & c.NOTE.WRITE != 0) hit = w.rescan(fd) catch null;
+                } else {
+                    hit = path;
+                }
+                if (ev.fflags & (c.NOTE.DELETE | c.NOTE.RENAME | c.NOTE.REVOKE) != 0) {
+                    hit = hit orelse path;
+                    w.forget(fd);
+                    // Editors save by renaming a new file over the old one.
+                    if (sys.exists(path)) w.addTreeKqueue(path) catch {};
+                }
+                if (changed == null) if (hit) |h| {
+                    w.last_change.clearRetainingCapacity();
+                    w.last_change.appendSlice(w.arena.allocator(), w.relative(h)) catch {};
+                    changed = w.last_change.items;
+                };
+            }
+            if (n < events.len) break;
         }
         return changed;
     }

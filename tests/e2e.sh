@@ -4,7 +4,8 @@
 set -u
 RTZ=$(realpath "${1:-zig-out/bin/rtz}")
 export RTZ_HOME=$(mktemp -d /tmp/rtz-e2e.XXXXXX)
-WORK=$(mktemp -d /tmp/rtz-e2e-apps.XXXXXX)
+# Resolved, because rtz sees the cwd as getcwd() does (/private/tmp on macOS).
+WORK=$(realpath "$(mktemp -d /tmp/rtz-e2e-apps.XXXXXX)")
 cd "$WORK"
 failures=0
 trap '"$RTZ" kill >/dev/null 2>&1; rm -rf "$RTZ_HOME" "$WORK"' EXIT

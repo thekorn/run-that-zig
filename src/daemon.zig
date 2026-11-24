@@ -7,6 +7,7 @@
 //! A connection that calls `subscribe` then also receives event lines
 //! `{"event":"log",...}` and `{"event":"process",...}`.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = std.c;
 const sys = @import("sys.zig");
 const app = @import("app.zig");
@@ -53,7 +54,7 @@ const Proc = struct {
     log_fd: c.fd_t = -1,
     cpu: f64 = 0,
     memory: u64 = 0,
-    last_ticks: u64 = 0,
+    last_cpu_ns: u64 = 0,
     last_sample: i64 = 0,
     watcher: ?*watch.Watcher = null,
     /// Monotonic time of a restart triggered by a file change. While set,
@@ -118,7 +119,7 @@ pub const Daemon = struct {
     sig_read_fd: c.fd_t = -1,
     killing: bool = false,
     next_sample: i64 = 0,
-    clk_tck: f64 = 100,
+    clk_tck: u64 = 100,
     page_size: u64 = 4096,
     err_buf: [1024]u8 = undefined,
     err_len: usize = 0,
@@ -148,7 +149,7 @@ pub const Daemon = struct {
         try sys.writeFileAtomic(d.gpa, d.home.pid_file, try std.fmt.bufPrint(&pidbuf, "{d}", .{c.getpid()}));
 
         var fds: [2]c.fd_t = undefined;
-        if (c.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true }) != 0) return error.SysCall;
+        try sys.pipe(&fds, true);
         d.sig_read_fd = fds[0];
         sig_write_fd = fds[1];
         var act: c.Sigaction = .{
@@ -160,11 +161,13 @@ pub const Daemon = struct {
         act.handler = .{ .handler = c.SIG.IGN };
         _ = c.sigaction(.PIPE, &act, null);
 
-        // glibc's _SC_CLK_TCK and _SC_PAGESIZE; std.c has no names for them.
-        const tck = c.sysconf(2);
-        if (tck > 0) d.clk_tck = @floatFromInt(tck);
-        const pg = c.sysconf(30);
-        if (pg > 0) d.page_size = @intCast(pg);
+        if (builtin.os.tag == .linux) {
+            // glibc's _SC_CLK_TCK and _SC_PAGESIZE; std.c has no names for them.
+            const tck = c.sysconf(2);
+            if (tck > 0) d.clk_tck = @intCast(tck);
+            const pg = c.sysconf(30);
+            if (pg > 0) d.page_size = @intCast(pg);
+        }
         timefmt.initTimezone();
     }
 
@@ -406,7 +409,7 @@ pub const Daemon = struct {
         }
     }
 
-    /// Samples CPU and memory from /proc and runs pm2's worker checks:
+    /// Samples CPU and memory and runs pm2's worker checks:
     /// max_memory_restart and the exponential backoff reset.
     fn sampleAndWork(d: *Daemon) void {
         const wall = sys.realtimeMs();
@@ -416,14 +419,14 @@ pub const Daemon = struct {
                 p.memory = 0;
                 continue;
             }
-            if (d.readProcStat(p.pid)) |sample| {
-                if (p.last_sample > 0 and wall > p.last_sample and sample.ticks >= p.last_ticks) {
-                    const secs = @as(f64, @floatFromInt(sample.ticks - p.last_ticks)) / d.clk_tck;
-                    p.cpu = secs * 1000.0 / @as(f64, @floatFromInt(wall - p.last_sample)) * 100.0;
+            if (d.readProcSample(p.pid)) |sample| {
+                if (p.last_sample > 0 and wall > p.last_sample and sample.cpu_ns >= p.last_cpu_ns) {
+                    const ms = @as(f64, @floatFromInt(sample.cpu_ns - p.last_cpu_ns)) / 1e6;
+                    p.cpu = ms / @as(f64, @floatFromInt(wall - p.last_sample)) * 100.0;
                 }
-                p.last_ticks = sample.ticks;
+                p.last_cpu_ns = sample.cpu_ns;
                 p.last_sample = wall;
-                p.memory = sample.rss_pages * d.page_size;
+                p.memory = sample.rss_bytes;
             }
             if (p.cfg.max_memory_restart > 0 and p.memory > p.cfg.max_memory_restart and p.after_stop == .none) {
                 dlog("Process {d} restarted because it exceeds --max-memory-restart value (current_memory={d} max_memory_limit={d} [octets])", .{ p.pm_id, p.memory, p.cfg.max_memory_restart });
@@ -437,7 +440,18 @@ pub const Daemon = struct {
         }
     }
 
-    fn readProcStat(d: *Daemon, pid: c.pid_t) ?struct { ticks: u64, rss_pages: u64 } {
+    /// Total CPU time and resident memory of a process: from /proc on Linux,
+    /// from proc_pidinfo() on macOS.
+    fn readProcSample(d: *Daemon, pid: c.pid_t) ?struct { cpu_ns: u64, rss_bytes: u64 } {
+        if (builtin.os.tag.isDarwin()) {
+            var info: ProcTaskInfo = undefined;
+            if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, @sizeOf(ProcTaskInfo)) != @sizeOf(ProcTaskInfo)) return null;
+            // CPU times are in mach absolute time units.
+            var tb: c.mach_timebase_info_data = undefined;
+            if (c.mach_timebase_info(&tb) != 0 or tb.denom == 0) return null;
+            const ticks: u128 = info.total_user + info.total_system;
+            return .{ .cpu_ns = @intCast(ticks * tb.numer / tb.denom), .rss_bytes = info.resident_size };
+        }
         var pb: [64]u8 = undefined;
         const stat_path = std.fmt.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch return null;
         const stat = sys.readFileAlloc(d.gpa, stat_path, 4096) catch return null;
@@ -460,7 +474,7 @@ pub const Daemon = struct {
                 else => {},
             }
         }
-        return .{ .ticks = utime + stime, .rss_pages = rss };
+        return .{ .cpu_ns = (utime + stime) * std.time.ns_per_s / d.clk_tck, .rss_bytes = rss * d.page_size };
     }
 
     // ------------------------------------------------------ process control
@@ -622,9 +636,9 @@ pub const Daemon = struct {
         var out_pipe: [2]c.fd_t = undefined;
         var err_pipe: [2]c.fd_t = undefined;
         var exec_pipe: [2]c.fd_t = undefined;
-        if (c.pipe2(&out_pipe, .{ .CLOEXEC = true }) != 0) return error.SysCall;
-        if (c.pipe2(&err_pipe, .{ .CLOEXEC = true }) != 0) return error.SysCall;
-        if (c.pipe2(&exec_pipe, .{ .CLOEXEC = true }) != 0) return error.SysCall;
+        try sys.pipe(&out_pipe, false);
+        try sys.pipe(&err_pipe, false);
+        try sys.pipe(&exec_pipe, false);
         const devnull = c.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true });
 
         const pid = c.fork();
@@ -869,8 +883,7 @@ pub const Daemon = struct {
 
     fn acceptConns(d: *Daemon) void {
         while (true) {
-            const fd = c.accept4(d.listen_fd, null, null, c.SOCK.CLOEXEC | c.SOCK.NONBLOCK);
-            if (fd < 0) return;
+            const fd = sys.acceptNonBlocking(d.listen_fd) orelse return;
             const conn = d.gpa.create(Conn) catch {
                 sys.close(fd);
                 return;
@@ -1303,3 +1316,27 @@ pub fn run(gpa: Allocator, home: paths.Home) !void {
     defer d.teardown();
     try d.loop();
 }
+
+// libproc's PROC_PIDTASKINFO (sys/proc_info.h); std.c does not declare it.
+const PROC_PIDTASKINFO = 4;
+const ProcTaskInfo = extern struct {
+    virtual_size: u64,
+    resident_size: u64,
+    total_user: u64,
+    total_system: u64,
+    threads_user: u64,
+    threads_system: u64,
+    policy: i32,
+    faults: i32,
+    pageins: i32,
+    cow_faults: i32,
+    messages_sent: i32,
+    messages_received: i32,
+    syscalls_mach: i32,
+    syscalls_unix: i32,
+    csw: i32,
+    threadnum: i32,
+    numrunning: i32,
+    priority: i32,
+};
+extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *anyopaque, buffersize: c_int) c_int;

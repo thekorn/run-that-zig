@@ -82,10 +82,7 @@ fn connect(a: Allocator, home: paths.Home, autostart: bool) !?Client {
 fn spawnDaemon(a: Allocator, home: paths.Home) !void {
     try sys.mkdirP(a, home.root);
     var exe_buf: [4096]u8 = undefined;
-    const n = c.readlink("/proc/self/exe", &exe_buf, exe_buf.len - 1);
-    if (n <= 0) return error.SysCall;
-    exe_buf[@intCast(n)] = 0;
-    const argv = try sys.toArgv(a, &.{ exe_buf[0..@intCast(n)], "__daemon" });
+    const argv = try sys.toArgv(a, &.{ try sys.selfExe(&exe_buf), "__daemon" });
     const log_fd = sys.openAppend(home.log_file);
     const devnull = c.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true });
     const root = try sys.dupeZ(a, home.root);

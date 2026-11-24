@@ -2,6 +2,7 @@
 //! is a single-threaded poll() loop, so everything here is plain blocking or
 //! non-blocking POSIX calls without std.Io.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = std.c;
 
 pub const fd_t = c.fd_t;
@@ -118,6 +119,50 @@ pub fn setNonBlocking(fd: fd_t) void {
     _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
 }
 
+pub fn setCloexec(fd: fd_t) void {
+    _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+}
+
+/// pipe() with both ends close-on-exec. macOS has no pipe2(); setting the
+/// flag afterwards is safe because rtz never forks from another thread.
+pub fn pipe(fds: *[2]fd_t, nonblock: bool) !void {
+    if (c.pipe(fds) != 0) return error.SysCall;
+    for (fds) |fd| {
+        setCloexec(fd);
+        if (nonblock) setNonBlocking(fd);
+    }
+}
+
+/// A close-on-exec unix stream socket; macOS has no SOCK_CLOEXEC.
+fn unixSocket() !fd_t {
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.SysCall;
+    setCloexec(fd);
+    return fd;
+}
+
+/// accept() returning a close-on-exec, non-blocking descriptor, or null.
+pub fn acceptNonBlocking(listen_fd: fd_t) ?fd_t {
+    const fd = c.accept(listen_fd, null, null);
+    if (fd < 0) return null;
+    setCloexec(fd);
+    setNonBlocking(fd);
+    return fd;
+}
+
+/// The absolute path of the running executable.
+pub fn selfExe(buf: *[4096]u8) ![:0]const u8 {
+    if (builtin.os.tag.isDarwin()) {
+        var size: u32 = buf.len;
+        if (c._NSGetExecutablePath(buf, &size) != 0) return error.SysCall;
+        return std.mem.span(@as([*:0]u8, @ptrCast(buf)));
+    }
+    const n = c.readlink("/proc/self/exe", buf, buf.len - 1);
+    if (n <= 0) return error.SysCall;
+    buf[@intCast(n)] = 0;
+    return buf[0..@intCast(n) :0];
+}
+
 pub fn unixAddr(path: []const u8) !c.sockaddr.un {
     var addr: c.sockaddr.un = .{ .path = undefined };
     if (path.len >= addr.path.len) return error.NameTooLong;
@@ -129,8 +174,7 @@ pub fn unixAddr(path: []const u8) !c.sockaddr.un {
 /// Connects to a unix stream socket; returns null when nothing listens there.
 pub fn connectUnix(path: []const u8) !?fd_t {
     const addr = try unixAddr(path);
-    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
-    if (fd < 0) return error.SysCall;
+    const fd = try unixSocket();
     if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) {
         close(fd);
         return null;
@@ -140,9 +184,9 @@ pub fn connectUnix(path: []const u8) !?fd_t {
 
 pub fn listenUnix(path: []const u8) !fd_t {
     const addr = try unixAddr(path);
-    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | c.SOCK.CLOEXEC | c.SOCK.NONBLOCK, 0);
-    if (fd < 0) return error.SysCall;
+    const fd = try unixSocket();
     errdefer close(fd);
+    setNonBlocking(fd);
     if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) return error.SysCall;
     if (c.listen(fd, 64) != 0) return error.SysCall;
     return fd;
@@ -184,7 +228,7 @@ pub fn toArgv(a: std.mem.Allocator, args: []const []const u8) ![*:null]const ?[*
 pub fn captureOutput(a: std.mem.Allocator, args: []const []const u8) ![]u8 {
     const argv = try toArgv(a, args);
     var p: [2]fd_t = undefined;
-    if (c.pipe2(&p, .{ .CLOEXEC = true }) != 0) return error.SysCall;
+    try pipe(&p, false);
     const pid = c.fork();
     if (pid < 0) return error.SysCall;
     if (pid == 0) {

@@ -4,7 +4,7 @@
 It keeps pm2's user-facing side (commands, options, ecosystem files, log
 layout and `jlist` output) and uses its own daemon protocol and home directory.
 
-Status: the daemon/runner works on Linux in fork mode, with watch mode.
+Status: the daemon/runner works on Linux and macOS in fork mode, with watch mode.
 Cluster mode, log rotation and startup scripts are not done yet.
 
 ## Build and test
@@ -66,8 +66,8 @@ in config files, seconds or `Nms` with `--watch-delay`). As in pm2:
   `rtz stop --watch` stops watching; `rtz restart --watch` starts it.
 
 Unlike pm2, the app's own log and pid files never trigger a restart, even
-when they sit inside the watched directory. It uses inotify, so it is
-Linux-only for now.
+when they sit inside the watched directory. It uses inotify on Linux and
+kqueue on macOS, where every watched file and directory holds a descriptor.
 
 ## How the daemon works
 
@@ -83,8 +83,9 @@ and a signal self-pipe. Restart decisions port pm2's `God.handleExit`:
 - Stopping sends `SIGINT` to the app's process group and then `SIGKILL` after
   `kill_timeout` (default 1600 ms).
 
-Watchers are inotify descriptors in the same `poll()` loop. CPU and memory
-come from `/proc`. Every second the daemon also applies
+Watchers are inotify (Linux) or kqueue (macOS) descriptors in the same
+`poll()` loop. CPU and memory come from `/proc` on Linux and
+`proc_pidinfo()` on macOS. Every second the daemon also applies
 `max_memory_restart`.
 
 Files under `$RTZ_HOME` (default `~/.rtz`), laid out like `~/.pm2`:
