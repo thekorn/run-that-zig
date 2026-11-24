@@ -208,9 +208,28 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     if (try getString(a, obj, &.{"exec_mode"})) |m| if (std.mem.startsWith(u8, m, "cluster")) {
         warn("cluster mode is not supported yet; starting {s} in fork mode", .{cfg.name});
     };
-    if (get(obj, &.{"watch"})) |w| if (!(w == .bool and !w.bool)) {
-        warn("watch is not supported yet; ignoring it for {s}", .{cfg.name});
+    // watch: true, a path, or a list of paths, relative to cwd.
+    if (get(obj, &.{"watch"})) |w| switch (w) {
+        .bool => |b| cfg.watch = b,
+        .string => |s| if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false")) {
+            cfg.watch = std.mem.eql(u8, s, "true");
+        } else {
+            cfg.watch = true;
+            cfg.watch_paths = try resolveList(a, cwd, try splitList(a, s), ctx);
+        },
+        .array => {
+            cfg.watch = true;
+            cfg.watch_paths = try resolveList(a, cwd, try getArgs(a, obj, &.{"watch"}) orelse &.{}, ctx);
+        },
+        else => return invalid("watch must be a boolean, a path or a list of paths", .{}),
     };
+    if (get(obj, &.{"ignore_watch"})) |v| {
+        cfg.ignore_watch = if (v == .array)
+            try getArgs(a, obj, &.{"ignore_watch"}) orelse &.{}
+        else
+            try splitList(a, try scalarString(a, v) orelse return invalid("ignore_watch must be a string or a list", .{}));
+    }
+    if (try getNum(a, obj, "watch_delay", parseDuration)) |n| cfg.watch_delay = n;
 
     if (try getBool(obj, "autorestart")) |b| cfg.autorestart = b;
     if (try getNum(a, obj, "max_restarts", parseInt)) |n| cfg.max_restarts = std.math.cast(u32, n) orelse std.math.maxInt(u32);
@@ -266,6 +285,20 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     if (try getString(a, obj, &.{"port"})) |port| try cfg.env.map.put(a, "PORT", port);
     try cfg.env.map.put(a, "RTZ_HOME", ctx.home.root);
     return cfg;
+}
+
+/// Splits "a,b c" into ["a", "b", "c"].
+fn splitList(a: Allocator, s: []const u8) Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, s, ", ");
+    while (it.next()) |item| try out.append(a, item);
+    return out.toOwnedSlice(a);
+}
+
+fn resolveList(a: Allocator, cwd: []const u8, items: []const []const u8, ctx: Context) Error![]const []const u8 {
+    const out = try a.alloc([]const u8, items.len);
+    for (items, out) |item, *o| o.* = try resolvePath(a, cwd, item, ctx.env);
+    return out;
 }
 
 pub fn warn(comptime fmt: []const u8, args: anytype) void {
@@ -346,6 +379,16 @@ test "resolve applies pm2 naming, interpreter and env rules" {
     try std.testing.expectEqualStrings("/usr", named.pm_cwd);
     try std.testing.expectEqualStrings("/dev/null", named.pm_out_log_path.?);
     try std.testing.expect(!named.autorestart);
+
+    // watch accepts a boolean, a path or a list; paths resolve against cwd.
+    const w = try resolve(a, try parseObj(a, "{\"script\":\"true\",\"cwd\":\"/srv\",\"watch\":[\"src\",\"/etc/app\"],\"ignore_watch\":\"logs, *.tmp\",\"watch_delay\":\"2s\"}"), ctx);
+    try std.testing.expect(w.watch);
+    try std.testing.expectEqualStrings("/srv/src", w.watch_paths[0]);
+    try std.testing.expectEqualStrings("/etc/app", w.watch_paths[1]);
+    try std.testing.expectEqualStrings("*.tmp", w.ignore_watch.?[1]);
+    try std.testing.expectEqual(@as(u64, 2000), w.watch_delay);
+    const off = try resolve(a, try parseObj(a, "{\"script\":\"true\",\"watch\":false}"), ctx);
+    try std.testing.expect(!off.watch and off.ignore_watch == null);
 
     try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"script\":\"no-such-binary-xyz\"}"), ctx));
     try std.testing.expect(std.mem.startsWith(u8, err_msg, "Script not found"));

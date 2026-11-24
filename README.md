@@ -4,8 +4,8 @@
 It keeps pm2's user-facing side (commands, options, ecosystem files, log
 layout and `jlist` output) and uses its own daemon protocol and home directory.
 
-Status: the daemon/runner works on Linux in fork mode. Cluster mode, watch
-mode, YAML configs, log rotation and startup scripts are not done yet.
+Status: the daemon/runner works on Linux in fork mode, with watch mode.
+Cluster mode, YAML configs, log rotation and startup scripts are not done yet.
 
 ## Build and test
 
@@ -29,6 +29,7 @@ rtz logs web --lines 50
 rtz restart web
 rtz stop all
 rtz save && rtz kill && rtz resurrect
+rtz start app.js --watch --ignore-watch "logs,*.tmp" --watch-delay 1
 ```
 
 Supported commands: `start`, `stop`, `restart`, `reload`, `delete`, `list`
@@ -42,7 +43,24 @@ pm2's keys: `script`, `args`, `interpreter`, `interpreter_args`, `cwd`, `env`,
 `env_<name>`, `namespace`, `autorestart`, `max_restarts`, `min_uptime`,
 `restart_delay`, `exp_backoff_restart_delay`, `kill_timeout`,
 `max_memory_restart`, `stop_exit_codes`, `time`, `log_date_format`,
-`out_file`, `error_file`, `log_file`, `pid_file`, `merge_logs`, `disable_logs`.
+`out_file`, `error_file`, `log_file`, `pid_file`, `merge_logs`, `disable_logs`,
+`watch`, `ignore_watch`, `watch_delay`.
+
+## Watch mode
+
+`watch: true` watches the app's `cwd` recursively; `watch` can also be a path
+or a list of paths. Changes restart the app after `watch_delay` (milliseconds
+in config files, seconds or `Nms` with `--watch-delay`). As in pm2:
+
+- Without `ignore_watch`, dotfiles and `node_modules` are ignored. With it,
+  only its patterns are: a name like `logs` matches any path segment, and a
+  glob like `build/*.o` or `**/*.tmp` matches the path relative to `cwd`.
+- A plain `rtz stop` keeps watching, so the next change starts the app again.
+  `rtz stop --watch` stops watching; `rtz restart --watch` starts it.
+
+Unlike pm2, the app's own log and pid files never trigger a restart, even
+when they sit inside the watched directory. It uses inotify, so it is
+Linux-only for now.
 
 ## How the daemon works
 
@@ -58,7 +76,8 @@ and a signal self-pipe. Restart decisions port pm2's `God.handleExit`:
 - Stopping sends `SIGINT` to the app's process group and then `SIGKILL` after
   `kill_timeout` (default 1600 ms).
 
-CPU and memory come from `/proc`. Every second the daemon also applies
+Watchers are inotify descriptors in the same `poll()` loop. CPU and memory
+come from `/proc`. Every second the daemon also applies
 `max_memory_restart`.
 
 Files under `$RTZ_HOME` (default `~/.rtz`), laid out like `~/.pm2`:

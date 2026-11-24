@@ -1,0 +1,240 @@
+//! pm2's watch mode on Linux inotify: watches an app's paths recursively
+//! and reports changes that `ignore_watch` does not exclude.
+const std = @import("std");
+const c = std.c;
+const linux = std.os.linux;
+const sys = @import("sys.zig");
+
+const Allocator = std.mem.Allocator;
+
+const mask: u32 = linux.IN.CREATE | linux.IN.DELETE | linux.IN.CLOSE_WRITE |
+    linux.IN.MOVED_FROM | linux.IN.MOVED_TO | linux.IN.DELETE_SELF | linux.IN.MOVE_SELF;
+
+pub const Watcher = struct {
+    arena: std.heap.ArenaAllocator,
+    fd: c.fd_t,
+    /// Watch descriptor to the absolute path it watches.
+    paths: std.AutoHashMapUnmanaged(i32, []const u8) = .empty,
+    /// Relative paths are matched against ignore patterns from here.
+    base: []const u8,
+    /// null means pm2's default: dotfiles and node_modules.
+    ignore: ?[]const []const u8,
+    /// Absolute files whose changes never count, such as the app's logs.
+    quiet: []const []const u8,
+    last_change: std.ArrayList(u8) = .empty,
+
+    pub fn create(gpa: Allocator, base: []const u8, roots: []const []const u8, ignore: ?[]const []const u8, quiet: []const []const u8) !*Watcher {
+        const fd = c.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
+        if (fd < 0) return error.SysCall;
+        const w = try gpa.create(Watcher);
+        w.* = .{ .arena = .init(gpa), .fd = fd, .base = base, .ignore = ignore, .quiet = quiet };
+        errdefer w.destroy(gpa);
+        for (if (roots.len > 0) roots else &.{base}) |root| try w.addTree(root);
+        if (w.paths.count() == 0) return error.NothingToWatch;
+        return w;
+    }
+
+    pub fn destroy(w: *Watcher, gpa: Allocator) void {
+        sys.close(w.fd);
+        w.arena.deinit();
+        gpa.destroy(w);
+    }
+
+    fn relative(w: *Watcher, abs: []const u8) []const u8 {
+        if (std.mem.eql(u8, abs, w.base)) return ".";
+        if (std.mem.startsWith(u8, abs, w.base) and abs.len > w.base.len and abs[w.base.len] == '/')
+            return abs[w.base.len + 1 ..];
+        return abs;
+    }
+
+    fn ignored(w: *Watcher, abs: []const u8) bool {
+        for (w.quiet) |q| if (std.mem.eql(u8, q, abs)) return true;
+        return isIgnored(w.relative(abs), w.ignore);
+    }
+
+    /// Watches `path` and, if it is a directory, everything below it that is
+    /// not ignored. Symlinked directories are not followed.
+    fn addTree(w: *Watcher, path: []const u8) !void {
+        const a = w.arena.allocator();
+        if (w.ignored(path)) return;
+        const z = try sys.dupeZ(a, path);
+        const wd = c.inotify_add_watch(w.fd, z.ptr, mask | linux.IN.DONT_FOLLOW);
+        if (wd < 0) return;
+        try w.paths.put(a, wd, z);
+        const dir = c.opendir(z.ptr) orelse return;
+        defer _ = c.closedir(dir);
+        while (c.readdir(dir)) |ent| {
+            const name = std.mem.sliceTo(&ent.name, 0);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            if (ent.type != linux.DT.DIR and ent.type != linux.DT.UNKNOWN) continue;
+            const child = try std.fmt.allocPrint(a, "{s}/{s}", .{ path, name });
+            if (ent.type == linux.DT.UNKNOWN) {
+                const cz = try sys.dupeZ(a, child);
+                const probe = c.opendir(cz.ptr) orelse continue;
+                _ = c.closedir(probe);
+            }
+            try w.addTree(child);
+        }
+    }
+
+    /// Reads all pending events. Returns the path of a change that is not
+    /// ignored, relative to the app's cwd, or null.
+    pub fn drain(w: *Watcher) ?[]const u8 {
+        var changed: ?[]const u8 = null;
+        var buf: [16384]u8 align(@alignOf(linux.inotify_event)) = undefined;
+        while (true) {
+            const n = c.read(w.fd, &buf, buf.len);
+            if (n <= 0) break;
+            var off: usize = 0;
+            while (off < @as(usize, @intCast(n))) {
+                const ev: *const linux.inotify_event = @ptrCast(@alignCast(&buf[off]));
+                const name = std.mem.sliceTo(buf[off + @sizeOf(linux.inotify_event) ..][0..ev.len], 0);
+                off += @sizeOf(linux.inotify_event) + ev.len;
+                if (ev.mask & linux.IN.Q_OVERFLOW != 0) {
+                    changed = changed orelse ".";
+                    continue;
+                }
+                const dir = w.paths.get(ev.wd) orelse continue;
+                if (ev.mask & linux.IN.IGNORED != 0) {
+                    _ = w.paths.remove(ev.wd);
+                    continue;
+                }
+                const abs = if (name.len == 0) dir else std.fmt.allocPrint(w.arena.allocator(), "{s}/{s}", .{ dir, name }) catch continue;
+                if (w.ignored(abs)) continue;
+                if (ev.mask & linux.IN.ISDIR != 0 and ev.mask & (linux.IN.CREATE | linux.IN.MOVED_TO) != 0) {
+                    w.addTree(abs) catch {};
+                }
+                if (changed == null) {
+                    w.last_change.clearRetainingCapacity();
+                    w.last_change.appendSlice(w.arena.allocator(), w.relative(abs)) catch {};
+                    changed = w.last_change.items;
+                }
+            }
+        }
+        return changed;
+    }
+};
+
+/// pm2's default ignore (`/[\/\\]\.|node_modules/`) or the app's
+/// ignore_watch patterns. A pattern without a slash matches any path
+/// segment; one with a slash is a glob over the relative path or a prefix of
+/// it. `*` and `?` stay within a segment, `**` crosses segments.
+pub fn isIgnored(rel: []const u8, patterns: ?[]const []const u8) bool {
+    if (std.mem.eql(u8, rel, ".")) return false;
+    const list = patterns orelse {
+        var it = std.mem.splitScalar(u8, rel, '/');
+        while (it.next()) |seg| {
+            if (seg.len > 1 and seg[0] == '.') return true;
+            if (std.mem.eql(u8, seg, "node_modules")) return true;
+        }
+        return false;
+    };
+    for (list) |raw| {
+        var pat = raw;
+        if (std.mem.startsWith(u8, pat, "./")) pat = pat[2..];
+        while (pat.len > 1 and pat[pat.len - 1] == '/') pat = pat[0 .. pat.len - 1];
+        if (pat.len == 0) continue;
+        if (std.mem.indexOfScalar(u8, pat, '/') == null) {
+            var it = std.mem.splitScalar(u8, rel, '/');
+            while (it.next()) |seg| if (glob(pat, seg)) return true;
+        } else {
+            var end: usize = 0;
+            while (end <= rel.len) : (end += 1) {
+                if (end == rel.len or rel[end] == '/') {
+                    if (glob(pat, rel[0..end])) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn glob(pat: []const u8, s: []const u8) bool {
+    if (pat.len == 0) return s.len == 0;
+    if (std.mem.startsWith(u8, pat, "**")) {
+        var rest = pat[2..];
+        if (rest.len > 0 and rest[0] == '/') rest = rest[1..];
+        var i: usize = 0;
+        while (i <= s.len) : (i += 1) {
+            if (glob(rest, s[i..])) return true;
+        }
+        return false;
+    }
+    switch (pat[0]) {
+        '*' => {
+            var i: usize = 0;
+            while (i <= s.len) : (i += 1) {
+                if (glob(pat[1..], s[i..])) return true;
+                if (i < s.len and s[i] == '/') break;
+            }
+            return false;
+        },
+        '?' => return s.len > 0 and s[0] != '/' and glob(pat[1..], s[1..]),
+        else => return s.len > 0 and s[0] == pat[0] and glob(pat[1..], s[1..]),
+    }
+}
+
+test "default ignore skips dotfiles and node_modules" {
+    try std.testing.expect(isIgnored(".git/index", null));
+    try std.testing.expect(isIgnored("src/.cache", null));
+    try std.testing.expect(isIgnored("node_modules/x/y.js", null));
+    try std.testing.expect(!isIgnored("src/app.js", null));
+    try std.testing.expect(!isIgnored(".", null));
+}
+
+test "ignore_watch patterns" {
+    const pats: []const []const u8 = &.{ "logs", "build/*.o", "**/*.tmp", "./data/" };
+    try std.testing.expect(isIgnored("logs", pats));
+    try std.testing.expect(isIgnored("srv/logs/today.log", pats));
+    try std.testing.expect(isIgnored("build/main.o", pats));
+    try std.testing.expect(!isIgnored("build/sub/main.o", pats));
+    try std.testing.expect(isIgnored("a/b/c.tmp", pats));
+    try std.testing.expect(isIgnored("data/x.json", pats));
+    try std.testing.expect(!isIgnored("src/logs.js", pats));
+    // Custom patterns replace the default, as in pm2.
+    try std.testing.expect(!isIgnored(".env", pats));
+    try std.testing.expect(isIgnored("app.log", &.{"*.log"}));
+}
+
+test "watcher reports changes recursively and skips ignored paths" {
+    const gpa = std.testing.allocator;
+    var tmpl = "/tmp/rtz-watch-XXXXXX".*;
+    const dir = std.mem.span(mkdtemp(&tmpl) orelse return error.SkipZigTest);
+    var cleanup: std.heap.ArenaAllocator = .init(gpa);
+    defer cleanup.deinit();
+    defer _ = sys.captureOutput(cleanup.allocator(), &.{ "/bin/rm", "-rf", dir }) catch {};
+    const sub = try std.fmt.allocPrint(gpa, "{s}/src", .{dir});
+    defer gpa.free(sub);
+    try sys.mkdirP(gpa, sub);
+    const log = try std.fmt.allocPrint(gpa, "{s}/out.log", .{dir});
+    defer gpa.free(log);
+
+    const w = try Watcher.create(gpa, dir, &.{}, null, &.{log});
+    defer w.destroy(gpa);
+    try std.testing.expect(w.drain() == null);
+
+    try touch(gpa, "{s}/out.log", dir);
+    try touch(gpa, "{s}/.hidden", dir);
+    try std.testing.expect(w.drain() == null);
+
+    try touch(gpa, "{s}/src/app.js", dir);
+    try std.testing.expectEqualStrings("src/app.js", w.drain().?);
+
+    // A directory created after start is watched too.
+    const fresh = try std.fmt.allocPrint(gpa, "{s}/src/new", .{dir});
+    defer gpa.free(fresh);
+    try sys.mkdirP(gpa, fresh);
+    try std.testing.expectEqualStrings("src/new", w.drain().?);
+    try touch(gpa, "{s}/src/new/deep.js", dir);
+    try std.testing.expectEqualStrings("src/new/deep.js", w.drain().?);
+}
+
+extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+
+fn touch(gpa: Allocator, comptime fmt: []const u8, dir: []const u8) !void {
+    const p = try std.fmt.allocPrintSentinel(gpa, fmt, .{dir}, 0);
+    defer gpa.free(p);
+    const fd = sys.openAppend(p);
+    sys.writeAll(fd, "x");
+    sys.close(fd);
+}

@@ -32,6 +32,14 @@ pub const AppConfig = struct {
     stop_exit_codes: []const i64 = &.{},
     /// Bytes of RSS above which the worker restarts the process; 0 disables.
     max_memory_restart: u64 = 0,
+    /// Restart on file changes (pm2's `watch`).
+    watch: bool = false,
+    /// Absolute paths to watch; empty means pm_cwd.
+    watch_paths: []const []const u8 = &.{},
+    /// Patterns to skip; null means pm2's default (dotfiles, node_modules).
+    ignore_watch: ?[]const []const u8 = null,
+    /// Milliseconds between a change and the restart.
+    watch_delay: u64 = 0,
     log_date_format: ?[]const u8 = null,
     merge_logs: bool = false,
     disable_logs: bool = false,

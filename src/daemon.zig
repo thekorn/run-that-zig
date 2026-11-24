@@ -12,6 +12,7 @@ const sys = @import("sys.zig");
 const app = @import("app.zig");
 const paths = @import("paths.zig");
 const timefmt = @import("timefmt.zig");
+const watch = @import("watch.zig");
 
 const Allocator = std.mem.Allocator;
 const Stringify = std.json.Stringify;
@@ -54,6 +55,10 @@ const Proc = struct {
     memory: u64 = 0,
     last_ticks: u64 = 0,
     last_sample: i64 = 0,
+    watcher: ?*watch.Watcher = null,
+    /// Monotonic time of a restart triggered by a file change. While set,
+    /// further changes are ignored, as in pm2.
+    watch_restart_at: ?i64 = null,
 };
 
 const Stream = struct {
@@ -174,6 +179,8 @@ pub const Daemon = struct {
     pub fn loop(d: *Daemon) !void {
         var pfds: std.ArrayList(c.pollfd) = .empty;
         defer pfds.deinit(d.gpa);
+        var watch_ids: std.ArrayList(u32) = .empty;
+        defer watch_ids.deinit(d.gpa);
         while (true) {
             pfds.clearRetainingCapacity();
             try pfds.append(d.gpa, .{ .fd = d.listen_fd, .events = c.POLL.IN, .revents = 0 });
@@ -186,6 +193,12 @@ pub const Daemon = struct {
             }
             const stream_base = pfds.items.len;
             for (d.streams.items) |s| try pfds.append(d.gpa, .{ .fd = s.fd, .events = c.POLL.IN, .revents = 0 });
+            const watch_base = pfds.items.len;
+            watch_ids.clearRetainingCapacity();
+            for (d.procs.items) |p| if (p.watcher) |w| {
+                try pfds.append(d.gpa, .{ .fd = w.fd, .events = c.POLL.IN, .revents = 0 });
+                try watch_ids.append(d.gpa, p.pm_id);
+            };
 
             const n = c.poll(pfds.items.ptr, @intCast(pfds.items.len), d.pollTimeout());
             if (n < 0 and sys.errno() != .INTR) return error.SysCall;
@@ -194,7 +207,7 @@ pub const Daemon = struct {
 
             // Streams and conns keep their positions during this pass; dead
             // ones are swept afterwards.
-            for (d.streams.items[0 .. pfds.items.len - stream_base], 0..) |*s, i| {
+            for (d.streams.items[0 .. watch_base - stream_base], 0..) |*s, i| {
                 if (pfds.items[stream_base + i].revents != 0) d.readStream(s);
             }
             const conn_count = stream_base - conn_base;
@@ -206,6 +219,12 @@ pub const Daemon = struct {
                 if (rev & c.POLL.OUT != 0) d.flushConn(conn);
             }
             if (pfds.items[0].revents != 0) d.acceptConns();
+            // Look watchers up again: handling signals may have deleted apps.
+            for (watch_ids.items, 0..) |id, k| {
+                if (pfds.items[watch_base + k].revents == 0) continue;
+                const p = d.byId(id) orelse continue;
+                if (p.watcher != null and p.watcher.?.fd == pfds.items[watch_base + k].fd) d.onWatchEvent(p);
+            }
 
             d.runTimers();
             d.checkPendings();
@@ -224,6 +243,7 @@ pub const Daemon = struct {
         for (d.procs.items) |p| {
             if (p.restart_at) |t| next = @min(next, t);
             if (p.kill_deadline) |t| next = @min(next, t);
+            if (p.watch_restart_at) |t| next = @min(next, t);
         }
         return @intCast(std.math.clamp(next - now, 0, 1000));
     }
@@ -367,6 +387,10 @@ pub const Daemon = struct {
                 p.restart_time += 1;
                 d.launch(p) catch {};
             };
+            if (p.watch_restart_at) |t| if (now >= t) {
+                p.watch_restart_at = null;
+                d.watchRestart(p);
+            };
             if (p.kill_deadline) |t| if (now >= t) {
                 p.kill_deadline = null;
                 if (p.pid > 0) {
@@ -483,6 +507,8 @@ pub const Daemon = struct {
         const log_path: ?[:0]const u8 = if (cfg.pm_log_path) |s| try sys.dupeZ(a, s) else null;
         const pid_path = if (cfg.pm_pid_path) |s| try sys.dupeZ(a, s) else try std.fmt.allocPrintSentinel(a, "{s}/{s}-{d}.pid", .{ d.home.pids, safe, p.pm_id }, 0);
 
+        // The watcher borrows paths from the old config; restart re-creates it.
+        d.disableWatch(p);
         d.closeLogs(p);
         p.arena.deinit();
         p.arena = arena;
@@ -520,6 +546,7 @@ pub const Daemon = struct {
 
     fn removeProc(d: *Daemon, p: *Proc) void {
         d.publishProcess(p, "delete");
+        d.disableWatch(p);
         d.closeLogs(p);
         _ = c.unlink(p.pid_path.ptr);
         for (d.procs.items, 0..) |q, i| if (q == p) {
@@ -648,6 +675,7 @@ pub const Daemon = struct {
         p.cpu = 0;
         var pidbuf: [32]u8 = undefined;
         sys.writeFileAtomic(d.gpa, p.pid_path, std.fmt.bufPrint(&pidbuf, "{d}", .{pid}) catch unreachable) catch {};
+        if (p.cfg.watch and p.watcher == null) d.enableWatch(p);
         dlog("App [{s}:{d}] online", .{ p.cfg.name, p.pm_id });
         d.publishProcess(p, "online");
     }
@@ -683,10 +711,54 @@ pub const Daemon = struct {
     }
 
     fn beginKill(d: *Daemon) void {
+        if (!d.killing) for (d.procs.items) |p| d.disableWatch(p);
         d.killing = true;
         for (d.procs.items) |p| {
             p.after_stop = .none;
             d.stopProc(p);
+        }
+    }
+
+    // ---------------------------------------------------------------- watch
+
+    fn enableWatch(d: *Daemon, p: *Proc) void {
+        d.disableWatch(p);
+        var quiet: std.ArrayList([]const u8) = .empty;
+        const a = p.arena.allocator();
+        for ([_]?[]const u8{ p.out_path, p.err_path, p.log_path, p.pid_path, d.home.root }) |q| {
+            if (q) |path| quiet.append(a, path) catch return;
+        }
+        p.watcher = watch.Watcher.create(d.gpa, p.cfg.pm_cwd, p.cfg.watch_paths, p.cfg.ignore_watch, quiet.items) catch |e| {
+            dlog("[Watch] Could not watch {s}: {s}", .{ p.cfg.name, @errorName(e) });
+            return;
+        };
+        dlog("[Watch] Start watching {s}", .{p.cfg.name});
+    }
+
+    fn disableWatch(d: *Daemon, p: *Proc) void {
+        const w = p.watcher orelse return;
+        w.destroy(d.gpa);
+        p.watcher = null;
+        p.watch_restart_at = null;
+        dlog("[Watch] Stop watching {s}", .{p.cfg.name});
+    }
+
+    fn onWatchEvent(d: *Daemon, p: *Proc) void {
+        const path = p.watcher.?.drain() orelse return;
+        if (p.watch_restart_at != null or d.killing) return;
+        dlog("Change detected on path {s} for app {s} - restarting", .{ path, p.cfg.name });
+        p.watch_restart_at = sys.monotonicMs() + @as(i64, @intCast(p.cfg.watch_delay));
+    }
+
+    /// pm2's restartProcessName: restart a running app, start a stopped or
+    /// errored one, leave one that is stopping alone.
+    fn watchRestart(d: *Daemon, p: *Proc) void {
+        if (p.status == .stopping or p.after_stop != .none) return;
+        if (p.pid > 0) {
+            p.after_stop = .restart;
+            d.stopProc(p);
+        } else {
+            d.manualStart(p) catch {};
         }
     }
 
@@ -980,8 +1052,15 @@ pub const Daemon = struct {
             try d.writeProcs(js, ids);
             return .replied;
         }
+        const watch_flag = if (req.params.get("watch")) |v| v == .bool and v.bool else false;
         if (eq(u8, m, "stop")) {
             for (ids) |id| if (d.byId(id)) |p| {
+                // `stop --watch` also stops watching; a plain stop keeps the
+                // watcher, so a change starts the app again, as in pm2.
+                if (watch_flag) {
+                    p.cfg.watch = false;
+                    d.disableWatch(p);
+                }
                 p.after_stop = .none;
                 d.stopProc(p);
             };
@@ -992,6 +1071,9 @@ pub const Daemon = struct {
                 for (ids) |id| if (d.byId(id)) |p| try d.setConfig(p, req.a, cfg);
             }
             for (ids) |id| if (d.byId(id)) |p| {
+                if (watch_flag) p.cfg.watch = true;
+                // A restart re-creates the watcher so new files and config apply.
+                if (p.cfg.watch) d.enableWatch(p) else d.disableWatch(p);
                 if (p.pid > 0) {
                     p.after_stop = .restart;
                     d.stopProc(p);
@@ -1189,6 +1271,8 @@ fn writeProc(js: *Stringify, p: *Proc) !void {
     try js.write(p.pm_id);
     try js.objectField("status");
     try js.write(@tagName(p.status));
+    try js.objectField("watching");
+    try js.write(p.watcher != null);
     try js.objectField("exec_mode");
     try js.write("fork_mode");
     try js.objectField("instances");

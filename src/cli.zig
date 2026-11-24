@@ -108,7 +108,8 @@ fn spawnDaemon(a: Allocator, home: paths.Home) !void {
 
 // ---------------------------------------------------------------- options
 
-const Kind = enum { string, flag, negate };
+/// `optional` is a flag that also takes an inline value: `--watch=src,lib`.
+const Kind = enum { string, flag, negate, optional };
 const Spec = struct { long: []const u8, short: ?u8 = null, key: []const u8, kind: Kind = .string };
 
 /// pm2 CLI options, mapped to ecosystem keys.
@@ -135,7 +136,9 @@ const specs = [_]Spec{
     .{ .long = "time", .key = "time", .kind = .flag },
     .{ .long = "merge-logs", .key = "merge_logs", .kind = .flag },
     .{ .long = "disable-logs", .key = "disable_logs", .kind = .flag },
-    .{ .long = "watch", .short = 'w', .key = "watch", .kind = .flag },
+    .{ .long = "watch", .short = 'w', .key = "watch", .kind = .optional },
+    .{ .long = "ignore-watch", .key = "ignore_watch" },
+    .{ .long = "watch-delay", .key = "watch_delay" },
     .{ .long = "no-autorestart", .key = "autorestart", .kind = .negate },
     // Options of rtz itself rather than of an app.
     .{ .long = "env", .key = "@env" },
@@ -201,6 +204,7 @@ fn parseArgs(a: Allocator, args: []const []const u8) !Parsed {
         switch (s.kind) {
             .flag => try p.opts.put(a, s.key, .{ .bool = true }),
             .negate => try p.opts.put(a, s.key, .{ .bool = false }),
+            .optional => try p.opts.put(a, s.key, if (inline_val) |v| .{ .string = v } else .{ .bool = true }),
             .string => {
                 const val = inline_val orelse blk: {
                     i += 1;
@@ -210,6 +214,14 @@ fn parseArgs(a: Allocator, args: []const []const u8) !Parsed {
                 try p.opts.put(a, s.key, .{ .string = val });
             },
         }
+    }
+    // On the command line pm2 reads --watch-delay in seconds unless it ends in "ms".
+    if (p.str("watch_delay")) |wd| {
+        const ms: u64 = if (std.mem.endsWith(u8, wd, "ms"))
+            std.fmt.parseInt(u64, wd[0 .. wd.len - 2], 10) catch return printErr("invalid --watch-delay {s}", .{wd})
+        else
+            @intFromFloat(1000 * (std.fmt.parseFloat(f64, wd) catch return printErr("invalid --watch-delay {s}", .{wd})));
+        try p.opts.put(a, "watch_delay", .{ .integer = @intCast(ms) });
     }
     // pm2 takes stop exit codes as a list.
     if (p.str("stop_exit_codes")) |codes| {
@@ -354,7 +366,7 @@ fn printList(a: Allocator, out: *Out, list: Value, env: *const std.process.Envir
             try std.fmt.allocPrint(a, "{d}%", .{@round(cpu_f)}),
             try bytes(a, fint(monit, "memory")),
             user,
-            "disabled",
+            if (field(e, "watching") == .bool and field(e, "watching").bool) "enabled" else "disabled",
         });
         try rows.append(a, row);
     }
@@ -391,7 +403,7 @@ fn printDescribe(a: Allocator, out: *Out, list: Value) !void {
             &.{ "script id", try std.fmt.allocPrint(a, "{d}", .{fint(p, "pm_id")}) },
             &.{ "exec cwd", fstr(e, "pm_cwd") },
             &.{ "exec mode", "fork_mode" },
-            &.{ "watch & reload", "✘" },
+            &.{ "watch & reload", if (field(e, "watching") == .bool and field(e, "watching").bool) "✔" else "✘" },
             &.{ "unstable restarts", try std.fmt.allocPrint(a, "{d}", .{fint(e, "unstable_restarts")}) },
             &.{ "created at", if (fint(e, "created_at") > 0) try a.dupe(u8, timefmt.isoUtc(&tb, fint(e, "created_at"))) else "N/A" },
         };
@@ -444,6 +456,8 @@ const usage =
     \\  --kill-timeout, --max-memory-restart, --stop-exit-codes, --no-autorestart,
     \\  --time, --log-date-format, -o/--output, -e/--error, -l/--log, -p/--pid,
     \\  --merge-logs, --disable-logs, --env, --only, -f/--force, -- <script args>
+    \\  --watch[=paths], --ignore-watch <patterns>, --watch-delay <secs|Nms>
+    \\  (`stop --watch` stops watching; `restart --watch` starts it)
     \\
     \\Files live in $RTZ_HOME (default ~/.rtz).
     \\
@@ -619,7 +633,7 @@ fn cmdStart(x: Ctx) !void {
         const list = try cl.call("list", .{});
         const looks_like_script = std.mem.indexOfScalar(u8, target, '/') != null or std.fs.path.extension(target).len > 0;
         if (isNumber(target) or (!looks_like_script and existsTarget(list, target))) {
-            const res = try cl.call("restart", .{ .target = target });
+            const res = try cl.call("restart", .{ .target = target, .watch = x.p.has("watch") });
             reportIds("restartProcessId", target, res);
             msg("Process successfully started", .{});
             continue;
@@ -633,7 +647,7 @@ fn cmdStart(x: Ctx) !void {
         if (managed) |p| {
             const status = fstr(field(p, "pm2_env"), "status");
             if (std.mem.eql(u8, status, "stopped") or std.mem.eql(u8, status, "stopping") or std.mem.eql(u8, status, "errored")) {
-                const res = try cl.call("restart", .{ .target = try std.fmt.allocPrint(x.a, "{d}", .{fint(p, "pm_id")}) });
+                const res = try cl.call("restart", .{ .target = try std.fmt.allocPrint(x.a, "{d}", .{fint(p, "pm_id")}), .watch = x.p.has("watch") });
                 reportIds("restartProcessId", cfg.name, res);
                 msg("Process successfully started", .{});
                 continue;
@@ -710,7 +724,8 @@ fn cmdAction(x: Ctx, method: []const u8, action: []const u8) !void {
             try startConfig(x, target, method);
             return;
         }
-        const res = try cl.call(method, .{ .target = target });
+        // `stop --watch` stops watching; `restart --watch` starts watching.
+        const res = try cl.call(method, .{ .target = target, .watch = x.p.has("watch") });
         reportIds(action, target, res);
     }
     try printList(x.a, x.out, try cl.call("list", .{}), x.env);
@@ -819,6 +834,11 @@ test "parseArgs maps pm2 options and script args" {
     try std.testing.expectEqual(@as(usize, 2), p.opts.get("stop_exit_codes").?.array.items.len);
     try std.testing.expectEqualStrings("--port", p.script_args.?[0]);
     try std.testing.expectError(error.Reported, parseArgs(a, &.{"--bogus"}));
+    const w = try parseArgs(a, &.{ "app.js", "--watch=src,lib", "--watch-delay", "1.5", "--ignore-watch", "logs" });
+    try std.testing.expectEqualStrings("src,lib", w.str("watch").?);
+    try std.testing.expectEqual(@as(i64, 1500), w.opts.get("watch_delay").?.integer);
+    try std.testing.expect((try parseArgs(a, &.{ "--watch", "x" })).has("watch"));
+    try std.testing.expectEqual(@as(i64, 250), (try parseArgs(a, &.{"--watch-delay=250ms"})).opts.get("watch_delay").?.integer);
 }
 
 test "pm2 number formatting" {

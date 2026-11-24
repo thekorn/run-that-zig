@@ -19,5 +19,6 @@ test {
     _ = @import("paths.zig");
     _ = @import("config.zig");
     _ = @import("daemon.zig");
+    _ = @import("watch.zig");
     _ = cli;
 }

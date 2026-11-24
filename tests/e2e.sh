@@ -114,6 +114,40 @@ check "unknown targets are reported" "[RTZ][ERROR] Process or Namespace nope not
 rtz delete all >/dev/null
 check "delete all empties the list" "0" field 'length'
 
+# --- watch mode ---------------------------------------------------------------
+mkdir -p w/ignored && cp printer.sh w/app.sh
+restarts() { field '.[] | select(.name=="watched") | .pm2_env.restart_time'; }
+rtz start app.sh --name watched --cwd w --watch --ignore-watch "ignored,*.tmp" -o w/out.log >/dev/null
+wait_for "watched app online" '.[] | select(.name=="watched") | .pm2_env.status' online
+check "jlist reports watching" "true" field '.[] | select(.name=="watched") | .pm2_env.watching'
+check "ls shows watching enabled" "1" sh -c "\"$RTZ\" ls | grep watched | grep -c enabled"
+echo x > w/new.js
+wait_for "a new file restarts the app" '.[] | select(.name=="watched") | .pm2_env.restart_time' 1 3
+sleep 1
+check "its own log file inside cwd does not loop" "1" restarts
+echo x > w/ignored/a.js; echo x > w/scratch.tmp
+sleep 0.8
+check "ignore_watch paths do not restart" "1" restarts
+mkdir -p w/sub/deeper; sleep 0.5; restarted=$(restarts)
+sleep 0.5; echo x > w/sub/deeper/b.js
+wait_for "files in new subdirectories are watched" '.[] | select(.name=="watched") | .pm2_env.restart_time' $((restarted + 1)) 3
+rtz stop watched >/dev/null
+echo x >> w/new.js
+wait_for "a plain stop keeps watching, so a change starts it (pm2)" '.[] | select(.name=="watched") | .pm2_env.status' online 3
+rtz stop watched --watch >/dev/null
+check "stop --watch stops watching" "false" field '.[] | select(.name=="watched") | .pm2_env.watching'
+echo x >> w/new.js; sleep 0.8
+check "an unwatched stopped app stays stopped" "stopped" field '.[] | select(.name=="watched") | .pm2_env.status'
+rtz restart watched --watch >/dev/null
+check "restart --watch starts watching" "true" field '.[] | select(.name=="watched") | .pm2_env.watching'
+rtz delete watched >/dev/null
+rtz start app.sh --name slow --cwd w --watch --watch-delay 1 -o /dev/null >/dev/null
+wait_for "slow app online" '.[] | select(.name=="slow") | .pm2_env.status' online
+echo x >> w/new.js; sleep 0.5
+check "no restart before watch_delay" "0" field '.[] | select(.name=="slow") | .pm2_env.restart_time'
+wait_for "restart after watch_delay" '.[] | select(.name=="slow") | .pm2_env.restart_time' 1 3
+rtz delete slow >/dev/null
+
 # --- ecosystem file: env_<name>, --only, namespace -------------------------
 cat > ecosystem.json <<EOF
 { "apps": [
