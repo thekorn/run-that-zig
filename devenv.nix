@@ -13,6 +13,8 @@
   ];
 
   enterTest = ''
+    # devenv test only shows the script's stderr; stdout goes to its log.
+    exec >&2
     zig version | grep -Fx 0.17.1
     zig build test
     zig build e2e
