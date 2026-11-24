@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Prepares a fresh Amp orb: installs Nix and devenv, builds the devenv
+# environment pinned by devenv.lock (Zig, ZLS, node, jq), exports it to login
+# shells in this repository, and warms the Zig build cache.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+step() {
+  local name="$1"
+  shift
+  local start=$SECONDS
+  echo "==> $name"
+  "$@"
+  echo "<== $name ($((SECONDS - start))s)"
+}
+
+nix_profile="$HOME/.nix-profile"
+
+install_nix() {
+  if [[ ! -x "$nix_profile/bin/nix" ]]; then
+    curl -fsSL https://nixos.org/nix/install | sh -s -- --no-daemon --yes
+  fi
+  mkdir -p "$HOME/.config/nix"
+  grep -qs '^experimental-features' "$HOME/.config/nix/nix.conf" ||
+    echo 'experimental-features = nix-command flakes' >>"$HOME/.config/nix/nix.conf"
+}
+
+install_devenv() {
+  command -v devenv >/dev/null || nix profile add nixpkgs#devenv
+  devenv version
+}
+
+build_devenv() {
+  # Builds the environment and caches its evaluation under .devenv/.
+  devenv --no-tui direnv-export >/dev/null
+}
+
+hook_login_shells() {
+  # Amp and supervised services start in non-interactive login shells. Load the
+  # devenv environment there when the shell starts inside this repository.
+  local marker="# run-that-zig devenv environment"
+  grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null && return
+  cat >>"$HOME/.bash_profile" <<EOF
+
+$marker
+if [[ -z "\${DEVENV_ROOT:-}" && ( "\$PWD" == "$repo_root" || "\$PWD" == "$repo_root"/* ) ]]; then
+  if _rtz_devenv="\$(cd "$repo_root" && "$nix_profile/bin/devenv" --no-tui direnv-export 2>>"\$HOME/.cache/devenv-hook.log")"; then
+    eval "\$_rtz_devenv"
+  else
+    echo "devenv environment failed to load; see ~/.cache/devenv-hook.log" >&2
+  fi
+  unset _rtz_devenv
+fi
+EOF
+}
+
+warm_build() {
+  # Fills .zig-cache and the global Zig cache so the first build in a thread is fast.
+  devenv --no-tui shell -- bash -c 'zig version && zig build && zig build test'
+}
+
+# The Nix installer cannot update this running script's environment.
+# shellcheck disable=SC1091
+step "nix" install_nix
+source "$nix_profile/etc/profile.d/nix.sh"
+step "devenv" install_devenv
+step "devenv environment" build_devenv
+step "login shell hook" hook_login_shells
+step "warm zig build cache" warm_build
