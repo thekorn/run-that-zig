@@ -90,6 +90,9 @@ const Outcome = enum { replied, deferred };
 const Failure = error{Reported};
 
 var sig_write_fd: c.fd_t = -1;
+/// The open-file limit the daemon started with; apps get it back, since only
+/// the daemon needs the raised one (a descriptor per watched path on macOS).
+var app_file_limit: ?c.rlimit = null;
 
 fn onSignal(sig: c.SIG) callconv(.c) void {
     const saved = c._errno().*;
@@ -144,6 +147,7 @@ pub const Daemon = struct {
         }
         _ = c.unlink(d.home.sock.ptr);
         d.listen_fd = try sys.listenUnix(d.home.sock);
+        app_file_limit = sys.raiseFileLimit();
 
         var pidbuf: [32]u8 = undefined;
         try sys.writeFileAtomic(d.gpa, d.home.pid_file, try std.fmt.bufPrint(&pidbuf, "{d}", .{c.getpid()}));
@@ -650,6 +654,7 @@ pub const Daemon = struct {
             // Child: its own session and process group, so stopping the app
             // signals everything it started (pm2's treekill).
             _ = c.setsid();
+            if (app_file_limit) |*l| _ = c.setrlimit(.NOFILE, l);
             var dfl: c.Sigaction = .{ .handler = .{ .handler = c.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
             for ([_]c.SIG{ .CHLD, .TERM, .INT, .HUP, .USR2, .PIPE }) |s| _ = c.sigaction(s, &dfl, null);
             _ = c.dup2(devnull, 0);
