@@ -137,6 +137,9 @@ const specs = [_]Spec{
     .{ .long = "ignore-watch", .key = "ignore_watch" },
     .{ .long = "watch-delay", .key = "watch_delay" },
     .{ .long = "no-autorestart", .key = "autorestart", .kind = .negate },
+    .{ .long = "wait-ready", .key = "wait_ready", .kind = .flag },
+    .{ .long = "listen-timeout", .key = "listen_timeout" },
+    .{ .long = "instance-var", .key = "instance_var" },
     // Options of rtz itself rather than of an app.
     .{ .long = "env", .key = "@env" },
     .{ .long = "only", .key = "@only" },
@@ -176,7 +179,8 @@ fn parseArgs(a: Allocator, args: []const []const u8) !Parsed {
             p.script_args = args[i + 1 ..];
             break;
         }
-        if (arg.len < 2 or arg[0] != '-') {
+        // Negative numbers are values, as in `rtz scale web -1`.
+        if (arg.len < 2 or arg[0] != '-' or (std.fmt.parseInt(i64, arg, 10) catch null) != null) {
             try p.positional.append(a, arg);
             continue;
         }
@@ -355,7 +359,7 @@ fn printList(a: Allocator, out: *Out, list: Value, env: *const std.process.Envir
             try std.fmt.allocPrint(a, "{d}", .{fint(p, "pm_id")}),
             fstr(p, "name"),
             fstr(e, "namespace"),
-            "fork",
+            if (std.mem.eql(u8, fstr(e, "exec_mode"), "cluster_mode")) "cluster" else "fork",
             try std.fmt.allocPrint(a, "{d}", .{fint(p, "pid")}),
             if (online) try since(a, now - fint(e, "pm_uptime")) else "0",
             try std.fmt.allocPrint(a, "{d}", .{fint(e, "restart_time")}),
@@ -399,7 +403,7 @@ fn printDescribe(a: Allocator, out: *Out, list: Value) !void {
             &.{ "interpreter args", nargs_text },
             &.{ "script id", try std.fmt.allocPrint(a, "{d}", .{fint(p, "pm_id")}) },
             &.{ "exec cwd", fstr(e, "pm_cwd") },
-            &.{ "exec mode", "fork_mode" },
+            &.{ "exec mode", fstr(e, "exec_mode") },
             &.{ "watch & reload", if (field(e, "watching") == .bool and field(e, "watching").bool) "✔" else "✘" },
             &.{ "unstable restarts", try std.fmt.allocPrint(a, "{d}", .{fint(e, "unstable_restarts")}) },
             &.{ "created at", if (fint(e, "created_at") > 0) try a.dupe(u8, timefmt.isoUtc(&tb, fint(e, "created_at"))) else "N/A" },
@@ -442,6 +446,7 @@ const usage =
     \\  reloadLogs                         reopen log files
     \\  save|dump                          save the process list
     \\  resurrect                          start the saved process list
+    \\  scale <name> <N|+N|-N>             set, add or remove instances
     \\  reset <target>                     reset restart counters
     \\  sendSignal <signal> <target>       send a signal to processes
     \\  pid [name]                         print pids
@@ -454,6 +459,8 @@ const usage =
     \\  --time, --log-date-format, -o/--output, -e/--error, -l/--log, -p/--pid,
     \\  --merge-logs, --disable-logs, --env, --only, -f/--force, -- <script args>
     \\  --watch[=paths], --ignore-watch <patterns>, --watch-delay <secs|Nms>
+    \\  -i/--instances <N|max|-N>, --wait-ready, --listen-timeout, --instance-var
+    \\  (Node/Bun scripts with instances run in cluster mode; `reload` is rolling)
     \\  (`stop --watch` stops watching; `restart --watch` starts it)
     \\
     \\Files live in $RTZ_HOME (default ~/.rtz).
@@ -532,6 +539,13 @@ pub fn run(a: Allocator, argv: []const []const u8, env: *const std.process.Envir
         var cl = try x.client();
         msg("Resurrecting", .{});
         _ = try cl.call("resurrect", .{});
+        return printList(a, &out, try cl.call("list", .{}), env);
+    }
+    if (eq(u8, cmd, "scale")) {
+        if (pos.len < 2) return printErr("usage: rtz scale <app_name> <number|+number|-number>", .{});
+        var cl = try x.client();
+        _ = try cl.call("scale", .{ .target = pos[0], .number = pos[1] });
+        msg("Scaling application {s} to {s}", .{ pos[0], pos[1] });
         return printList(a, &out, try cl.call("list", .{}), env);
     }
     if (eq(u8, cmd, "reset")) {
@@ -651,7 +665,7 @@ fn cmdStart(x: Ctx) !void {
             }
             if (!x.p.has("@force")) return printErr("Script already launched, add -f option to force re-execution", .{});
         }
-        msg("Starting {s} in fork_mode (1 instance)", .{cfg.pm_exec_path});
+        msg("Starting {s} in {s} ({d} instance{s})", .{ cfg.pm_exec_path, cfg.exec_mode, cfg.instances, if (cfg.instances > 1) "s" else "" });
         _ = try cl.call("start", .{ .config = cfg });
         msg("Done.", .{});
     }
@@ -705,7 +719,7 @@ fn startConfig(x: Ctx, file: []const u8, action: []const u8) !void {
         } else {
             if (!eq(u8, action, "start")) config.warn("Applications {s} not running, starting...", .{cfg.name});
             _ = try cl.call("start", .{ .config = cfg });
-            msg("App [{s}] launched (1 instances)", .{cfg.name});
+            msg("App [{s}] launched ({d} instances)", .{ cfg.name, cfg.instances });
         }
     }
     only = null;
@@ -831,6 +845,9 @@ test "parseArgs maps pm2 options and script args" {
     try std.testing.expectEqual(@as(usize, 2), p.opts.get("stop_exit_codes").?.array.items.len);
     try std.testing.expectEqualStrings("--port", p.script_args.?[0]);
     try std.testing.expectError(error.Reported, parseArgs(a, &.{"--bogus"}));
+    const sc = try parseArgs(a, &.{ "web", "-1", "-i", "max" });
+    try std.testing.expectEqualStrings("-1", sc.positional.items[1]);
+    try std.testing.expectEqualStrings("max", sc.str("instances").?);
     const w = try parseArgs(a, &.{ "app.js", "--watch=src,lib", "--watch-delay", "1.5", "--ignore-watch", "logs" });
     try std.testing.expectEqualStrings("src,lib", w.str("watch").?);
     try std.testing.expectEqual(@as(i64, 1500), w.opts.get("watch_delay").?.integer);

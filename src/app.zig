@@ -40,8 +40,21 @@ pub const AppConfig = struct {
     ignore_watch: ?[]const []const u8 = null,
     /// Milliseconds between a change and the restart.
     watch_delay: u64 = 0,
+    /// "fork_mode" or "cluster_mode" (Node/Bun scripts sharing a port).
+    exec_mode: []const u8 = "fork_mode",
+    /// How many instances `start` creates; resolved from pm2's 0/max/-N.
+    instances: u32 = 1,
+    /// Environment variable holding the instance number.
+    instance_var: []const u8 = "NODE_APP_INSTANCE",
+    /// Environment variable incremented per instance, from its env value.
+    increment_var: ?[]const u8 = null,
+    /// Reload waits for process.send('ready') instead of listen().
+    wait_ready: bool = false,
+    /// Milliseconds a reload waits for the new instance before going on.
+    listen_timeout: u64 = 3000,
     log_date_format: ?[]const u8 = null,
-    merge_logs: bool = false,
+    /// False gives each instance its own log files, suffixed with its pm_id.
+    merge_logs: bool = true,
     disable_logs: bool = false,
     /// Log and pid paths; null means the daemon picks pm2's default under
     /// RTZ_HOME. "/dev/null" disables a stream.

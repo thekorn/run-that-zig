@@ -4,8 +4,9 @@
 It keeps pm2's user-facing side (commands, options, ecosystem files, log
 layout and `jlist` output) and uses its own daemon protocol and home directory.
 
-Status: the daemon/runner works on Linux and macOS in fork mode, with watch mode.
-Cluster mode, log rotation and startup scripts are not done yet.
+Status: the daemon/runner works on Linux and macOS in fork mode, with watch
+mode, and on Linux in cluster mode. Log rotation and startup scripts are not
+done yet.
 
 ## Build and test
 
@@ -55,7 +56,8 @@ with `node`), and use pm2's keys: `script`, `args`, `interpreter`, `interpreter_
 `restart_delay`, `exp_backoff_restart_delay`, `kill_timeout`,
 `max_memory_restart`, `stop_exit_codes`, `time`, `log_date_format`,
 `out_file`, `error_file`, `log_file`, `pid_file`, `merge_logs`, `disable_logs`,
-`watch`, `ignore_watch`, `watch_delay`.
+`watch`, `ignore_watch`, `watch_delay`, `instances`, `exec_mode`,
+`instance_var`, `increment_var`, `wait_ready`, `listen_timeout`.
 
 YAML is read by rtz's own parser, with the types js-yaml (pm2's parser) gives
 plain values: `true`/`false`, `null`/`~`, integers and floats; anything else,
@@ -63,6 +65,28 @@ like `300M`, is a string. It covers block mappings and lists, flow `[...]` and
 `{...}`, quoted strings, `|`/`>` block text, and comments. Anchors, aliases,
 tags, multi-line quoted strings and multiple documents are rejected with the
 line number.
+
+## Cluster mode
+
+`-i N` or `instances: N` starts N instances (`0` or `max` is one per CPU, `-N`
+is N fewer than the CPUs). Each gets its own pm_id, `NODE_APP_INSTANCE` (or
+`instance_var`) from 0, `increment_var` if set, and, unless `merge_logs` is
+set, its own `<name>-out-<id>.log` files. As in pm2, a Node or Bun script with
+`instances` runs in cluster mode; any other script falls back to N fork-mode
+instances. `rtz scale <name> N|+N|-N` sets, adds or removes instances.
+
+`rtz reload` restarts cluster instances one at a time: it starts the new
+process, waits until it listens (or calls `process.send('ready')` with
+`--wait-ready`, up to `listen_timeout`, default 3000 ms), then stops the old one.
+
+> **TODO(cluster): this approach needs to be reconsidered.** pm2 shares a port
+> through Node's `cluster` module in its Node daemon. rtz runs every instance
+> as its own process and loads `src/cluster_preload.js` with `node -r`, which
+> makes TCP `listen()` use `SO_REUSEPORT`. That needs Linux and Node ≥ 22.12,
+> balances by kernel hash instead of round-robin, and during a reload resets
+> connections queued on the old socket unless the host sets
+> `net.ipv4.tcp_migrate_req=1`. Alternatives: one Node primary per app using
+> `cluster`, or rtz holding the listening socket and passing it to instances.
 
 ## Watch mode
 

@@ -300,6 +300,13 @@ test "signal names round trip" {
     try std.testing.expectEqualStrings("SIGTERM", signalName(15));
 }
 
+/// Online CPUs (glibc's _SC_NPROCESSORS_ONLN), for pm2's `instances: max`.
+pub fn cpuCount() u32 {
+    // _SC_NPROCESSORS_ONLN is 84 in glibc and 58 on Darwin.
+    const n = c.sysconf(if (builtin.os.tag.isDarwin()) 58 else 84);
+    return if (n > 0) @intCast(n) else 1;
+}
+
 pub fn dupeZ(a: std.mem.Allocator, s: []const u8) ![:0]u8 {
     return a.dupeSentinel(u8, s, 0);
 }

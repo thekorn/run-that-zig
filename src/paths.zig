@@ -11,6 +11,8 @@ pub const Home = struct {
     pid_file: [:0]const u8,
     log_file: [:0]const u8,
     dump: []const u8,
+    /// The cluster-mode preload the daemon writes for `node -r`.
+    preload: [:0]const u8,
 
     pub fn init(a: std.mem.Allocator, env: *const std.process.Environ.Map) !Home {
         const root = if (env.get("RTZ_HOME")) |h|
@@ -25,6 +27,7 @@ pub const Home = struct {
             .pid_file = try std.fmt.allocPrintSentinel(a, "{s}/rtz.pid", .{root}, 0),
             .log_file = try std.fmt.allocPrintSentinel(a, "{s}/rtz.log", .{root}, 0),
             .dump = try std.fmt.allocPrint(a, "{s}/dump.rtz", .{root}),
+            .preload = try std.fmt.allocPrintSentinel(a, "{s}/rtz-cluster.js", .{root}, 0),
         };
     }
 };

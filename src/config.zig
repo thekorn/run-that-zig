@@ -203,12 +203,25 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
         .namespace = try getString(a, obj, &.{"namespace"}) orelse "default",
     };
 
-    if (try getNum(a, obj, "instances", parseInt)) |n| if (n > 1) {
-        warn("cluster mode is not supported yet; starting {s} as a single fork-mode process", .{cfg.name});
-    };
-    if (try getString(a, obj, &.{"exec_mode"})) |m| if (std.mem.startsWith(u8, m, "cluster")) {
-        warn("cluster mode is not supported yet; starting {s} in fork mode", .{cfg.name});
-    };
+    // Instances and exec mode, as pm2's verifyConfs and determineExecMode:
+    // any `instances` on a Node/Bun script means cluster mode.
+    const instances = try getInstances(a, obj);
+    cfg.instances = resolveInstances(instances orelse 1);
+    const js_runtime = isJsRuntime(interp);
+    var cluster = if (try getString(a, obj, &.{"exec_mode"})) |m| blk: {
+        if (std.mem.eql(u8, m, "cluster") or std.mem.eql(u8, m, "cluster_mode")) break :blk true;
+        if (std.mem.eql(u8, m, "fork") or std.mem.eql(u8, m, "fork_mode")) break :blk false;
+        return invalid("exec_mode must be fork or cluster, not {s}", .{m});
+    } else instances != null and js_runtime;
+    if (cluster and !js_runtime) {
+        warn("Cluster mode is only available for Node.js/Bun scripts ({s} runs with interpreter '{s}'), falling back to fork mode", .{ exec_path, interp });
+        cluster = false;
+    }
+    cfg.exec_mode = if (cluster) "cluster_mode" else "fork_mode";
+    if (try getBool(obj, "wait_ready")) |b| cfg.wait_ready = b;
+    if (try getNum(a, obj, "listen_timeout", parseDuration)) |n| cfg.listen_timeout = n;
+    if (try getString(a, obj, &.{"instance_var"})) |s| cfg.instance_var = s;
+    if (try getString(a, obj, &.{"increment_var"})) |s| cfg.increment_var = s;
     // watch: true, a path, or a list of paths, relative to cwd.
     if (get(obj, &.{"watch"})) |w| switch (w) {
         .bool => |b| cfg.watch = b,
@@ -258,7 +271,8 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
 
     if (try getBool(obj, "time") orelse false) cfg.log_date_format = "YYYY-MM-DDTHH:mm:ss";
     if (try getString(a, obj, &.{"log_date_format"})) |f| cfg.log_date_format = f;
-    if (try getBool(obj, "merge_logs") orelse try getBool(obj, "combine_logs")) |b| cfg.merge_logs = b;
+    // pm2 merges logs only for a fork-mode app started without `instances`.
+    cfg.merge_logs = try getBool(obj, "merge_logs") orelse try getBool(obj, "combine_logs") orelse (!cluster and instances == null);
 
     cfg.pm_out_log_path = try logPath(a, obj, "out_file", cwd, ctx) orelse try logPath(a, obj, "output", cwd, ctx);
     cfg.pm_err_log_path = try logPath(a, obj, "error_file", cwd, ctx) orelse try logPath(a, obj, "error", cwd, ctx);
@@ -286,6 +300,28 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     if (try getString(a, obj, &.{"port"})) |port| try cfg.env.map.put(a, "PORT", port);
     try cfg.env.map.put(a, "RTZ_HOME", ctx.home.root);
     return cfg;
+}
+
+fn getInstances(a: Allocator, obj: ObjectMap) Error!?i64 {
+    const v = get(obj, &.{"instances"}) orelse return null;
+    if (v == .integer) return v.integer;
+    if (v == .float) return @intFromFloat(v.float);
+    const s = std.mem.trim(u8, try scalarString(a, v) orelse return invalid("instances must be a number or \"max\"", .{}), " ");
+    if (std.mem.eql(u8, s, "max")) return 0;
+    return std.fmt.parseInt(i64, s, 10) catch invalid("invalid instances: {s}", .{s});
+}
+
+/// pm2's God.prepare: 0 means one per CPU, -N means N fewer than the CPUs.
+pub fn resolveInstances(n: i64) u32 {
+    const cpus: i64 = sys.cpuCount();
+    var r = if (n == 0) cpus else if (n < 0) cpus + n else n;
+    if (r <= 0) r = 1;
+    return @intCast(@min(r, 4096));
+}
+
+fn isJsRuntime(interp: []const u8) bool {
+    const base = std.fs.path.basename(interp);
+    return std.mem.startsWith(u8, base, "node") or std.mem.startsWith(u8, base, "bun");
 }
 
 /// Splits "a,b c" into ["a", "b", "c"].
@@ -386,6 +422,17 @@ test "resolve applies pm2 naming, interpreter and env rules" {
     try std.testing.expectEqualStrings("/usr", named.pm_cwd);
     try std.testing.expectEqualStrings("/dev/null", named.pm_out_log_path.?);
     try std.testing.expect(!named.autorestart);
+
+    // instances: "max" is one per CPU; a non-Node script falls back to fork
+    // mode but keeps its instances, each with its own logs.
+    const many = try resolve(a, try parseObj(a, "{\"script\":\"/bin/sh\",\"instances\":\"max\",\"exec_mode\":\"cluster\"}"), ctx);
+    try std.testing.expectEqualStrings("fork_mode", many.exec_mode);
+    try std.testing.expectEqual(sys.cpuCount(), many.instances);
+    try std.testing.expect(!many.merge_logs);
+    const fewer = try resolve(a, try parseObj(a, "{\"script\":\"/bin/sh\",\"instances\":-1}"), ctx);
+    try std.testing.expectEqual(@max(1, sys.cpuCount() - 1), fewer.instances);
+    try std.testing.expect(sh.merge_logs and sh.instances == 1);
+    try std.testing.expect(isJsRuntime("/usr/local/bin/node") and isJsRuntime("bun") and !isJsRuntime("none"));
 
     // watch accepts a boolean, a path or a list; paths resolve against cwd.
     const w = try resolve(a, try parseObj(a, "{\"script\":\"true\",\"cwd\":\"/srv\",\"watch\":[\"src\",\"/etc/app\"],\"ignore_watch\":\"logs, *.tmp\",\"watch_delay\":\"2s\"}"), ctx);

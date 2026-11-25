@@ -169,6 +169,84 @@ check "relative out_file resolves against cwd" "$WORK/custom/b.log" field '.[] |
 rtz stop eco >/dev/null
 check "a namespace is a target" "stopped,stopped" field 'map(.pm2_env.status) | join(",")'
 
+# --- cluster mode (needs node) -----------------------------------------------
+if command -v node >/dev/null; then
+cat > server.js <<'JS'
+const http = require('http');
+const delay = Number(process.env.READY_DELAY || 0);
+http.createServer((req, res) => res.end(`${process.env.NODE_APP_INSTANCE}:${process.pid}\n`))
+  .listen(Number(process.env.PORT), () => {
+    console.log(`listening ${process.env.NODE_APP_INSTANCE}`);
+    if (delay) setTimeout(() => process.send('ready'), delay);
+  });
+JS
+web() { field "[.[] | select(.name==\"web2\") | $1 | tostring] | join(\",\")"; }
+PORT=18631 rtz start server.js -i 2 --name web2 >/dev/null
+wait_for "-i 2 starts two instances" '[.[] | select(.name=="web2") | .pm2_env.status] | join(",")' "online,online"
+check "a Node script with instances runs in cluster mode" "cluster_mode,cluster_mode" web .pm2_env.exec_mode
+check "each instance gets NODE_APP_INSTANCE" "0,1" web .pm2_env.NODE_APP_INSTANCE
+for id in $(web .pm_id | tr , ' '); do
+  for _ in $(seq 50); do grep -q listening "$RTZ_HOME/logs/web2-out-$id.log" 2>/dev/null && break; sleep 0.1; done
+done
+check "each instance logs to its own -<id> file" "2" sh -c "cat '$RTZ_HOME'/logs/web2-out-*.log | grep -c listening"
+check "ls shows cluster mode" "2" sh -c "\"$RTZ\" ls | grep web2 | grep -c cluster"
+responders=$(for _ in $(seq 40); do curl -s localhost:18631; done | sort -u | wc -l)
+(( responders == 2 )) && pass "both instances serve the shared port" || fail "both instances serve the shared port ($responders)"
+
+old=$(web .pid)
+rm -f reload.done
+( fails=0; ok=0; end=$((SECONDS + 15))
+  while [[ ! -e reload.done ]] && (( SECONDS < end )); do
+    if curl -s -m 2 localhost:18631 >/dev/null; then ok=$((ok + 1)); else fails=$((fails + 1)); fi
+  done; echo "$fails $ok" > reload.result ) &
+sleep 0.3
+rtz reload web2 >/dev/null
+touch reload.done; wait
+read -r fails ok < reload.result
+# Without net.ipv4.tcp_migrate_req=1 the kernel resets connections queued on
+# the old instance's socket when it closes (see src/cluster_preload.js).
+if [[ "$(cat /proc/sys/net/ipv4/tcp_migrate_req 2>/dev/null)" == 1 ]]; then allowed=0; else allowed=2; fi
+(( fails <= allowed && ok > 10 )) && pass "rolling reload drops no requests ($ok served, $fails reset, $allowed allowed)" || fail "rolling reload drops no requests ($fails failed, $ok served)"
+new=$(web .pid); overlap=0
+for p in ${old//,/ }; do [[ ",$new," == *",$p,"* ]] && overlap=1; done
+(( overlap == 0 )) && pass "reload replaces every process" || fail "reload replaces every process ($old -> $new)"
+check "reload counts one restart per instance" "1,1" web .pm2_env.restart_time
+check "old processes are gone after reload" "" sh -c "for p in ${old//,/ }; do kill -0 \$p 2>/dev/null && echo \$p; done"
+
+rtz scale web2 4 >/dev/null
+wait_for "scale N adds instances" '[.[] | select(.name=="web2") | .pm2_env.status] | join(",")' "online,online,online,online"
+check "new instances take the next numbers" "0,1,2,3" web .pm2_env.NODE_APP_INSTANCE
+sleep 0.8
+check "scaled instances share the port without crashing" "1,1,0,0" web .pm2_env.restart_time
+rtz scale web2 -2 >/dev/null
+check "scale -N removes the oldest instances, as pm2" "2,3" web .pm2_env.NODE_APP_INSTANCE
+rtz scale web2 +1 >/dev/null
+check "scale +N reuses the lowest free number" "2,3,0" web .pm2_env.NODE_APP_INSTANCE
+check "scale to the current count is refused" "[RTZ][ERROR] Nothing to do" sh -c "\"$RTZ\" scale web2 3 2>&1 >/dev/null"
+rtz delete web2 >/dev/null
+
+READY_DELAY=1000 PORT=18632 rtz start server.js -i 1 --name ready --wait-ready >/dev/null
+wait_for "wait_ready app online" '.[] | select(.name=="ready") | .pm2_env.status' online
+sleep 1.2
+start=$(date +%s%N); rtz reload ready >/dev/null; elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+(( elapsed >= 900 && elapsed < 2900 )) && pass "--wait-ready reload waits for process.send('ready') (${elapsed}ms)" || fail "--wait-ready reload waits for process.send('ready') (${elapsed}ms)"
+rtz delete ready >/dev/null
+PORT=18633 rtz start server.js -i 1 --name silent --wait-ready --listen-timeout 400 >/dev/null
+wait_for "silent app online" '.[] | select(.name=="silent") | .pm2_env.status' online
+start=$(date +%s%N); rtz reload silent >/dev/null; elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+(( elapsed >= 350 && elapsed < 2000 )) && pass "reload goes on after listen_timeout (${elapsed}ms)" || fail "reload goes on after listen_timeout (${elapsed}ms)"
+check "the replacement stays online" "online 1" field '.[] | select(.name=="silent") | "\(.pm2_env.status) \(.pm2_env.restart_time)"'
+rtz delete silent >/dev/null
+else
+  echo "skip - cluster mode tests need node"
+fi
+
+rtz start printer.sh -i 2 --name multi >/dev/null
+wait_for "a non-Node script with -i runs N fork instances" '[.[] | select(.name=="multi") | .pm2_env.exec_mode] | join(",")' "fork_mode,fork_mode"
+rtz restart multi >/dev/null
+check "restart of fork instances restarts each" "1,1" field '[.[] | select(.name=="multi") | .pm2_env.restart_time | tostring] | join(",")'
+rtz delete multi >/dev/null
+
 # --- YAML ecosystem file ----------------------------------------------------
 rtz delete all >/dev/null
 cat > ecosystem.yml <<'YAML'

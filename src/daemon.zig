@@ -15,6 +15,9 @@ const paths = @import("paths.zig");
 const timefmt = @import("timefmt.zig");
 const watch = @import("watch.zig");
 
+/// Loaded with `node -r` into cluster-mode instances; see the TODO there.
+const cluster_preload = @embedFile("cluster_preload.js");
+
 const Allocator = std.mem.Allocator;
 const Stringify = std.json.Stringify;
 const AppConfig = app.AppConfig;
@@ -60,12 +63,24 @@ const Proc = struct {
     /// Monotonic time of a restart triggered by a file change. While set,
     /// further changes are ignored, as in pm2.
     watch_restart_at: ?i64 = null,
+    /// Instance number among apps with the same name (NODE_APP_INSTANCE).
+    instance: u32 = 0,
+    /// During a rolling reload: the previous process, serving until the new
+    /// one listens.
+    old_pid: c.pid_t = 0,
+    reload: enum { none, waiting, stopping_old } = .none,
+    /// Monotonic deadline of the current reload phase.
+    reload_deadline: ?i64 = null,
 };
 
 const Stream = struct {
     fd: c.fd_t,
     pm_id: u32,
-    kind: enum { out, err },
+    /// The process writing to it; messages from a replaced process are ignored.
+    pid: c.pid_t = 0,
+    /// `msg` is fd 3 of a cluster instance, where the preload reports
+    /// "listening" and "ready".
+    kind: enum { out, err, msg },
     at_line_start: bool = true,
     dead: bool = false,
 };
@@ -116,6 +131,8 @@ pub const Daemon = struct {
     conns: std.ArrayList(*Conn) = .empty,
     streams: std.ArrayList(Stream) = .empty,
     pendings: std.ArrayList(Pending) = .empty,
+    /// pm_ids waiting for their turn in a rolling reload.
+    reload_queue: std.ArrayList(u32) = .empty,
     next_id: u32 = 0,
     next_conn_id: u64 = 1,
     listen_fd: c.fd_t = -1,
@@ -151,6 +168,7 @@ pub const Daemon = struct {
 
         var pidbuf: [32]u8 = undefined;
         try sys.writeFileAtomic(d.gpa, d.home.pid_file, try std.fmt.bufPrint(&pidbuf, "{d}", .{c.getpid()}));
+        try sys.writeFileAtomic(d.gpa, d.home.preload, cluster_preload);
 
         var fds: [2]c.fd_t = undefined;
         try sys.pipe(&fds, true);
@@ -251,12 +269,13 @@ pub const Daemon = struct {
             if (p.restart_at) |t| next = @min(next, t);
             if (p.kill_deadline) |t| next = @min(next, t);
             if (p.watch_restart_at) |t| next = @min(next, t);
+            if (p.reload_deadline) |t| next = @min(next, t);
         }
         return @intCast(std.math.clamp(next - now, 0, 1000));
     }
 
     fn anyStopping(d: *Daemon) bool {
-        for (d.procs.items) |p| if (p.status == .stopping) return true;
+        for (d.procs.items) |p| if (p.status == .stopping or p.old_pid > 0) return true;
         return false;
     }
 
@@ -303,6 +322,10 @@ pub const Daemon = struct {
             const pid = c.waitpid(-1, &st, c.W.NOHANG);
             if (pid <= 0) return;
             const s: u32 = @bitCast(st);
+            if (d.byOldPid(pid)) |p| {
+                d.oldExited(p);
+                continue;
+            }
             const p = d.byPid(pid) orelse continue;
             if (c.W.IFEXITED(s)) {
                 d.handleExit(p, c.W.EXITSTATUS(s), null);
@@ -320,6 +343,20 @@ pub const Daemon = struct {
         dlog("App [{s}:{d}] exited with code [{d}] via signal [{s}]", .{
             p.cfg.name, p.pm_id, code orelse 0, if (signal) |s| sys.signalName(s) else "SIGINT",
         });
+        if (p.reload == .waiting and p.old_pid > 0) {
+            // As pm2 unparks the old worker: the old process keeps serving.
+            dlog("-reload- New process of App [{s}:{d}] exited before it was ready, keeping the old one", .{ p.cfg.name, p.pm_id });
+            p.exit_code = code orelse 0;
+            p.pid = p.old_pid;
+            p.old_pid = 0;
+            p.status = .online;
+            p.reload = .none;
+            p.reload_deadline = null;
+            var pidbuf: [32]u8 = undefined;
+            sys.writeFileAtomic(d.gpa, p.pid_path, std.fmt.bufPrint(&pidbuf, "{d}", .{p.pid}) catch unreachable) catch {};
+            d.pumpReload();
+            return;
+        }
         p.pid = 0;
         p.kill_deadline = null;
         _ = c.unlink(p.pid_path.ptr);
@@ -393,6 +430,21 @@ pub const Daemon = struct {
                 p.restart_at = null;
                 p.restart_time += 1;
                 d.launch(p) catch {};
+            };
+            if (p.reload_deadline) |t| if (now >= t) {
+                p.reload_deadline = null;
+                switch (p.reload) {
+                    .waiting => {
+                        dlog("-reload- App [{s}:{d}] not ready after listen_timeout {d}ms, replacing the old process anyway", .{ p.cfg.name, p.pm_id, p.cfg.listen_timeout });
+                        d.retireOld(p);
+                    },
+                    .stopping_old => if (p.old_pid > 0) {
+                        dlog("Process with pid {d} still alive after {d}ms, sending it SIGKILL now...", .{ p.old_pid, p.cfg.kill_timeout });
+                        _ = c.kill(-p.old_pid, .KILL);
+                        _ = c.kill(p.old_pid, .KILL);
+                    },
+                    .none => {},
+                }
             };
             if (p.watch_restart_at) |t| if (now >= t) {
                 p.watch_restart_at = null;
@@ -503,6 +555,7 @@ pub const Daemon = struct {
             d.gpa.destroy(p);
         }
         try d.setConfig(p, scratch, cfg_value);
+        p.instance = d.freeInstance(p.cfg.name);
         d.next_id += 1;
         try d.procs.append(d.gpa, p);
         return p;
@@ -520,10 +573,16 @@ pub const Daemon = struct {
         if (cfg.name.len == 0) return d.fail("invalid app config: empty name", .{});
 
         const safe = try paths.fileSafeName(a, cfg.name);
-        const out_path = if (cfg.pm_out_log_path) |s| try sys.dupeZ(a, s) else try std.fmt.allocPrintSentinel(a, "{s}/{s}-out.log", .{ d.home.logs, safe }, 0);
-        const err_path = if (cfg.pm_err_log_path) |s| try sys.dupeZ(a, s) else try std.fmt.allocPrintSentinel(a, "{s}/{s}-error.log", .{ d.home.logs, safe }, 0);
-        const log_path: ?[:0]const u8 = if (cfg.pm_log_path) |s| try sys.dupeZ(a, s) else null;
-        const pid_path = if (cfg.pm_pid_path) |s| try sys.dupeZ(a, s) else try std.fmt.allocPrintSentinel(a, "{s}/{s}-{d}.pid", .{ d.home.pids, safe, p.pm_id }, 0);
+        var out_path: [:0]const u8 = if (cfg.pm_out_log_path) |s| try sys.dupeZ(a, s) else try std.fmt.allocPrintSentinel(a, "{s}/{s}-out.log", .{ d.home.logs, safe }, 0);
+        var err_path: [:0]const u8 = if (cfg.pm_err_log_path) |s| try sys.dupeZ(a, s) else try std.fmt.allocPrintSentinel(a, "{s}/{s}-error.log", .{ d.home.logs, safe }, 0);
+        var log_path: ?[:0]const u8 = if (cfg.pm_log_path) |s| try sys.dupeZ(a, s) else null;
+        // As pm2's executeApp: unmerged logs and every pid file get -<pm_id>.
+        if (!cfg.merge_logs) {
+            out_path = try idSuffix(a, out_path, ".log", p.pm_id);
+            err_path = try idSuffix(a, err_path, ".log", p.pm_id);
+            if (log_path) |lp| log_path = try idSuffix(a, lp, ".log", p.pm_id);
+        }
+        const pid_path = if (cfg.pm_pid_path) |s| try idSuffix(a, s, ".pid", p.pm_id) else try std.fmt.allocPrintSentinel(a, "{s}/{s}-{d}.pid", .{ d.home.pids, safe, p.pm_id }, 0);
 
         // The watcher borrows paths from the old config; restart re-creates it.
         d.disableWatch(p);
@@ -602,7 +661,8 @@ pub const Daemon = struct {
     }
 
     fn spawn(d: *Daemon, p: *Proc) !void {
-        dlog("App [{s}:{d}] starting in -fork mode-", .{ p.cfg.name, p.pm_id });
+        const cluster = isCluster(p);
+        dlog("App [{s}:{d}] starting in -{s} mode-", .{ p.cfg.name, p.pm_id, if (cluster) "cluster" else "fork" });
         d.openLogs(p);
 
         var scratch: std.heap.ArenaAllocator = .init(d.gpa);
@@ -613,6 +673,10 @@ pub const Daemon = struct {
         const direct = std.mem.eql(u8, p.cfg.exec_interpreter, "none");
         if (!direct) {
             try argv.append(a, try sys.dupeZ(a, p.cfg.exec_interpreter));
+            if (cluster) {
+                try argv.append(a, "-r");
+                try argv.append(a, d.home.preload.ptr);
+            }
             for (p.cfg.node_args) |arg| try argv.append(a, try sys.dupeZ(a, arg));
         }
         try argv.append(a, try sys.dupeZ(a, p.cfg.pm_exec_path));
@@ -626,7 +690,12 @@ pub const Daemon = struct {
         try env.put(a, "name", p.cfg.name);
         try env.put(a, "namespace", p.cfg.namespace);
         try env.put(a, "pm_id", try std.fmt.allocPrint(a, "{d}", .{p.pm_id}));
-        try env.put(a, "NODE_APP_INSTANCE", "0");
+        try env.put(a, p.cfg.instance_var, try std.fmt.allocPrint(a, "{d}", .{p.instance}));
+        if (p.cfg.increment_var) |iv| {
+            const base = std.fmt.parseInt(i64, p.cfg.env.map.get(iv) orelse "0", 10) catch 0;
+            try env.put(a, iv, try std.fmt.allocPrint(a, "{d}", .{base + p.instance}));
+        }
+        if (cluster) try env.put(a, "RTZ_IPC_FD", "3");
         try env.put(a, "RTZ_HOME", d.home.root);
         var envp: std.ArrayList(?[*:0]const u8) = .empty;
         var eit = env.iterator();
@@ -643,11 +712,13 @@ pub const Daemon = struct {
         try sys.pipe(&out_pipe, false);
         try sys.pipe(&err_pipe, false);
         try sys.pipe(&exec_pipe, false);
+        var msg_pipe: [2]c.fd_t = .{ -1, -1 };
+        if (cluster) try sys.pipe(&msg_pipe, false);
         const devnull = c.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true });
 
         const pid = c.fork();
         if (pid < 0) {
-            for ([_]c.fd_t{ out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1], exec_pipe[0], exec_pipe[1], devnull }) |fd| sys.close(fd);
+            for ([_]c.fd_t{ out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1], exec_pipe[0], exec_pipe[1], msg_pipe[0], msg_pipe[1], devnull }) |fd| sys.close(fd);
             return error.SysCall;
         }
         if (pid == 0) {
@@ -660,6 +731,9 @@ pub const Daemon = struct {
             _ = c.dup2(devnull, 0);
             _ = c.dup2(out_pipe[1], 1);
             _ = c.dup2(err_pipe[1], 2);
+            if (msg_pipe[1] == 3) {
+                _ = c.fcntl(3, c.F.SETFD, @as(c_int, 0));
+            } else if (msg_pipe[1] >= 0) _ = c.dup2(msg_pipe[1], 3);
             if (c.chdir(cwd.ptr) == 0) _ = c.execve(argv_z[0].?, argv_z, envp_z);
             const e: i32 = c._errno().*;
             _ = c.write(exec_pipe[1], @ptrCast(&e), @sizeOf(i32));
@@ -669,6 +743,7 @@ pub const Daemon = struct {
         sys.close(out_pipe[1]);
         sys.close(err_pipe[1]);
         sys.close(exec_pipe[1]);
+        sys.close(msg_pipe[1]);
         sys.close(devnull);
         var child_errno: i32 = 0;
         const got = c.read(exec_pipe[0], @ptrCast(&child_errno), @sizeOf(i32));
@@ -676,6 +751,7 @@ pub const Daemon = struct {
         if (got == @sizeOf(i32)) {
             sys.close(out_pipe[0]);
             sys.close(err_pipe[0]);
+            sys.close(msg_pipe[0]);
             _ = c.waitpid(pid, null, 0);
             const ename = @tagName(@as(c.E, @fromBackingInt(@intCast(child_errno))));
             return d.fail("spawn {s} in {s} failed: {s}", .{ std.mem.span(argv_z[0].?), p.cfg.pm_cwd, ename });
@@ -683,8 +759,12 @@ pub const Daemon = struct {
 
         sys.setNonBlocking(out_pipe[0]);
         sys.setNonBlocking(err_pipe[0]);
-        try d.streams.append(d.gpa, .{ .fd = out_pipe[0], .pm_id = p.pm_id, .kind = .out });
-        try d.streams.append(d.gpa, .{ .fd = err_pipe[0], .pm_id = p.pm_id, .kind = .err });
+        try d.streams.append(d.gpa, .{ .fd = out_pipe[0], .pm_id = p.pm_id, .pid = pid, .kind = .out });
+        try d.streams.append(d.gpa, .{ .fd = err_pipe[0], .pm_id = p.pm_id, .pid = pid, .kind = .err });
+        if (msg_pipe[0] >= 0) {
+            sys.setNonBlocking(msg_pipe[0]);
+            try d.streams.append(d.gpa, .{ .fd = msg_pipe[0], .pm_id = p.pm_id, .pid = pid, .kind = .msg });
+        }
 
         p.pid = pid;
         p.status = .online;
@@ -701,8 +781,16 @@ pub const Daemon = struct {
 
     /// Asks a process to stop: kill_signal to its process group now, SIGKILL
     /// after kill_timeout. Exits are handled in handleExit.
-    fn stopProc(_: *Daemon, p: *Proc) void {
+    fn stopProc(d: *Daemon, p: *Proc) void {
         p.restart_at = null;
+        // A stop during a reload ends it: the old process goes at once.
+        if (p.old_pid > 0) {
+            _ = c.kill(-p.old_pid, .KILL);
+            _ = c.kill(p.old_pid, .KILL);
+        }
+        p.reload = .none;
+        p.reload_deadline = null;
+        if (std.mem.indexOfScalar(u32, d.reload_queue.items, p.pm_id)) |i| _ = d.reload_queue.orderedRemove(i);
         if (p.pid <= 0) {
             p.status = .stopped;
             return;
@@ -731,6 +819,7 @@ pub const Daemon = struct {
 
     fn beginKill(d: *Daemon) void {
         if (!d.killing) for (d.procs.items) |p| d.disableWatch(p);
+        d.reload_queue.clearRetainingCapacity();
         d.killing = true;
         for (d.procs.items) |p| {
             p.after_stop = .none;
@@ -781,6 +870,131 @@ pub const Daemon = struct {
         }
     }
 
+    // --------------------------------------------------------------- reload
+
+    fn byOldPid(d: *Daemon, pid: c.pid_t) ?*Proc {
+        for (d.procs.items) |p| if (p.old_pid == pid) return p;
+        return null;
+    }
+
+    /// pm2's injectVariables: the lowest instance number not in use by an
+    /// app with the same name.
+    fn freeInstance(d: *Daemon, name: []const u8) u32 {
+        var i: u32 = 0;
+        outer: while (true) : (i += 1) {
+            for (d.procs.items) |q| if (q.instance == i and std.mem.eql(u8, q.cfg.name, name)) continue :outer;
+            return i;
+        }
+    }
+
+    /// Starts the next queued reload unless one is running. Instances reload
+    /// one at a time, so the others keep serving.
+    fn pumpReload(d: *Daemon) void {
+        for (d.procs.items) |p| if (p.reload != .none) return;
+        while (d.reload_queue.items.len > 0) {
+            const p = d.byId(d.reload_queue.orderedRemove(0)) orelse continue;
+            if (p.status != .online or p.pid <= 0) {
+                if (p.pid <= 0) d.manualStart(p) catch {};
+                continue;
+            }
+            if (d.beginReload(p)) return;
+        }
+    }
+
+    /// pm2's hardReload: start a new process next to the running one.
+    fn beginReload(d: *Daemon, p: *Proc) bool {
+        dlog("-reload- Starting a new process for App [{s}:{d}]", .{ p.cfg.name, p.pm_id });
+        p.old_pid = p.pid;
+        p.pid = 0;
+        p.restart_time += 1;
+        p.created_at = 0;
+        p.unstable_restarts = 0;
+        p.prev_restart_delay = 0;
+        d.launch(p) catch {
+            p.pid = p.old_pid;
+            p.old_pid = 0;
+            p.status = .online;
+            p.restart_time -= 1;
+            return false;
+        };
+        p.reload = .waiting;
+        p.reload_deadline = sys.monotonicMs() + @as(i64, @intCast(p.cfg.listen_timeout));
+        return true;
+    }
+
+    fn onMessage(d: *Daemon, s: *Stream, data: []const u8) void {
+        const p = d.byId(s.pm_id) orelse return;
+        if (p.pid != s.pid) return;
+        const want: []const u8 = if (p.cfg.wait_ready) "ready" else "listening";
+        var it = std.mem.tokenizeScalar(u8, data, '\n');
+        while (it.next()) |line| {
+            if (p.reload == .waiting and std.mem.eql(u8, line, want)) {
+                dlog("-reload- New process of App [{s}:{d}] {s}", .{ p.cfg.name, p.pm_id, line });
+                d.retireOld(p);
+            }
+        }
+    }
+
+    /// The new process is ready (or listen_timeout passed): stop the old one.
+    fn retireOld(d: *Daemon, p: *Proc) void {
+        if (p.old_pid <= 0) {
+            p.reload = .none;
+            p.reload_deadline = null;
+            d.pumpReload();
+            return;
+        }
+        const sig = sys.signalFromName(p.cfg.kill_signal) orelse .INT;
+        if (c.kill(-p.old_pid, sig) != 0) _ = c.kill(p.old_pid, sig);
+        p.reload = .stopping_old;
+        p.reload_deadline = sys.monotonicMs() + @as(i64, @intCast(p.cfg.kill_timeout));
+    }
+
+    fn oldExited(d: *Daemon, p: *Proc) void {
+        p.old_pid = 0;
+        // Still waiting for the new process; retireOld then has nothing to stop.
+        if (p.reload == .waiting) return;
+        if (p.reload == .stopping_old) dlog("-reload- App [{s}:{d}] reloaded", .{ p.cfg.name, p.pm_id });
+        p.reload = .none;
+        p.reload_deadline = null;
+        d.pumpReload();
+    }
+
+    /// pm2's scale: N sets the count, +N adds and -N removes instances.
+    /// Removal takes the oldest instances first, as pm2 does.
+    fn doScale(d: *Daemon, conn: *Conn, req: Req, js: *Stringify, name: []const u8) !Outcome {
+        const num = req.str("number") orelse return d.fail("missing number", .{});
+        var procs: std.ArrayList(*Proc) = .empty;
+        for (d.procs.items) |p| if (std.mem.eql(u8, p.cfg.name, name)) try procs.append(req.a, p);
+        if (procs.items.len == 0) return d.fail("Application {s} not found", .{name});
+        const count: i64 = @intCast(procs.items.len);
+        const n = std.fmt.parseInt(i64, num, 10) catch return d.fail("invalid number {s}", .{num});
+        var delta = if (num[0] == '+' or num[0] == '-') n else n - count;
+        delta = @max(delta, -count);
+        if (delta == 0) return d.fail("Nothing to do", .{});
+        var ids: std.ArrayList(u32) = .empty;
+        if (delta > 0) {
+            const text = try Stringify.valueAlloc(req.a, procs.items[0].cfg, .{});
+            const value = try std.json.parseFromSliceLeaky(std.json.Value, req.a, text, .{});
+            for (0..@intCast(delta)) |_| {
+                const p = try d.addProc(req.a, value);
+                dlog("Scaling up application {s}: App [{s}:{d}]", .{ name, name, p.pm_id });
+                d.manualStart(p) catch {};
+                try ids.append(req.a, p.pm_id);
+            }
+        } else {
+            for (procs.items[0..@intCast(-delta)]) |p| {
+                try ids.append(req.a, p.pm_id);
+                p.after_stop = .delete;
+                d.stopProc(p);
+                d.settleStopped(p);
+            }
+        }
+        for (d.procs.items) |p| if (std.mem.eql(u8, p.cfg.name, name)) {
+            p.cfg.instances = @intCast(count + delta);
+        };
+        return d.defer_(conn, req, js, ids.items);
+    }
+
     // ----------------------------------------------------------------- logs
 
     fn readStream(d: *Daemon, s: *Stream) void {
@@ -796,7 +1010,7 @@ pub const Daemon = struct {
                 s.dead = true;
                 return;
             }
-            d.writeLog(s, buf[0..@intCast(n)]);
+            if (s.kind == .msg) d.onMessage(s, buf[0..@intCast(n)]) else d.writeLog(s, buf[0..@intCast(n)]);
         }
     }
 
@@ -1065,6 +1279,7 @@ pub const Daemon = struct {
         if (eq(u8, m, "resurrect")) return d.doResurrect(req, js);
 
         const target = req.str("target") orelse return d.fail("missing target", .{});
+        if (eq(u8, m, "scale")) return d.doScale(conn, req, js, target);
         const ids = try d.matchTarget(req.a, target);
         if (eq(u8, m, "describe")) {
             try d.writeProcs(js, ids);
@@ -1088,11 +1303,17 @@ pub const Daemon = struct {
             if (req.params.get("config")) |cfg| {
                 for (ids) |id| if (d.byId(id)) |p| try d.setConfig(p, req.a, cfg);
             }
+            const rolling = eq(u8, m, "reload");
             for (ids) |id| if (d.byId(id)) |p| {
                 if (watch_flag) p.cfg.watch = true;
                 // A restart re-creates the watcher so new files and config apply.
                 if (p.cfg.watch) d.enableWatch(p) else d.disableWatch(p);
-                if (p.pid > 0) {
+                if (rolling and isCluster(p) and p.status == .online and p.pid > 0) {
+                    // pm2's reload of cluster instances: one at a time, with
+                    // the old process serving until the new one listens.
+                    if (p.reload == .none and std.mem.indexOfScalar(u32, d.reload_queue.items, id) == null)
+                        try d.reload_queue.append(d.gpa, id);
+                } else if (p.pid > 0) {
                     p.after_stop = .restart;
                     d.stopProc(p);
                 } else {
@@ -1100,6 +1321,7 @@ pub const Daemon = struct {
                     d.manualStart(p) catch {};
                 }
             };
+            d.pumpReload();
             return d.defer_(conn, req, js, ids);
         }
         if (eq(u8, m, "delete")) {
@@ -1138,9 +1360,17 @@ pub const Daemon = struct {
 
     fn doStart(d: *Daemon, req: Req, js: *Stringify) !Outcome {
         const cfg = req.params.get("config") orelse return d.fail("missing config", .{});
-        const p = try d.addProc(req.a, cfg);
-        try d.manualStart(p);
-        try d.writeProcs(js, &.{p.pm_id});
+        var n: u32 = 1;
+        if (cfg == .object) if (cfg.object.get("instances")) |v| if (v == .integer and v.integer > 1) {
+            n = @intCast(v.integer);
+        };
+        var ids: std.ArrayList(u32) = .empty;
+        for (0..n) |_| {
+            const p = try d.addProc(req.a, cfg);
+            d.manualStart(p) catch |e| if (n == 1) return e;
+            try ids.append(req.a, p.pm_id);
+        }
+        try d.writeProcs(js, ids.items);
         return .replied;
     }
 
@@ -1151,11 +1381,13 @@ pub const Daemon = struct {
             return d.fail("{s} is not valid JSON", .{d.home.dump});
         if (list != .array) return d.fail("{s} is not a JSON array", .{d.home.dump});
         var ids: std.ArrayList(u32) = .empty;
+        // Apps already running are skipped; every saved instance comes back.
+        const before = d.procs.items.len;
         outer: for (list.array.items) |item| {
             if (item != .object) continue;
             const name = item.object.get("name") orelse continue;
             if (name != .string) continue;
-            for (d.procs.items) |p| if (std.mem.eql(u8, p.cfg.name, name.string)) continue :outer;
+            for (d.procs.items[0..before]) |p| if (std.mem.eql(u8, p.cfg.name, name.string)) continue :outer;
             const p = d.addProc(req.a, item) catch continue;
             d.manualStart(p) catch {};
             try ids.append(req.a, p.pm_id);
@@ -1177,7 +1409,8 @@ pub const Daemon = struct {
 
     fn pendingDone(d: *Daemon, pd: Pending) bool {
         for (pd.ids) |id| if (d.byId(id)) |p| {
-            if (p.status == .stopping or p.after_stop != .none) return false;
+            if (p.status == .stopping or p.after_stop != .none or p.reload != .none) return false;
+            if (std.mem.indexOfScalar(u32, d.reload_queue.items, id) != null) return false;
         };
         return true;
     }
@@ -1291,10 +1524,8 @@ fn writeProc(js: *Stringify, p: *Proc) !void {
     try js.write(@tagName(p.status));
     try js.objectField("watching");
     try js.write(p.watcher != null);
-    try js.objectField("exec_mode");
-    try js.write("fork_mode");
-    try js.objectField("instances");
-    try js.write(1);
+    try js.objectField(p.cfg.instance_var);
+    try js.write(p.instance);
     try js.objectField("pm_uptime");
     try js.write(p.pm_uptime);
     try js.objectField("created_at");
@@ -1309,6 +1540,29 @@ fn writeProc(js: *Stringify, p: *Proc) !void {
     try js.write(p.exit_code);
     try js.endObject();
     try js.endObject();
+}
+
+fn isCluster(p: *const Proc) bool {
+    return std.mem.eql(u8, p.cfg.exec_mode, "cluster_mode");
+}
+
+/// pm2's `-[0-9]+\.log$|\.log$` -> `-<id>.log` (and the same for .pid).
+fn idSuffix(a: Allocator, path: []const u8, ext: []const u8, id: u32) ![:0]const u8 {
+    if (!std.mem.endsWith(u8, path, ext)) return sys.dupeZ(a, path);
+    var stem = path[0 .. path.len - ext.len];
+    var i = stem.len;
+    while (i > 0 and std.ascii.isDigit(stem[i - 1])) i -= 1;
+    if (i < stem.len and i > 0 and stem[i - 1] == '-') stem = stem[0 .. i - 1];
+    return std.fmt.allocPrintSentinel(a, "{s}-{d}{s}", .{ stem, id, ext }, 0);
+}
+
+test idSuffix {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("/l/web-out-3.log", try idSuffix(a, "/l/web-out.log", ".log", 3));
+    try std.testing.expectEqualStrings("/l/app-3.pid", try idSuffix(a, "/l/app-0.pid", ".pid", 3));
+    try std.testing.expectEqualStrings("/dev/null", try idSuffix(a, "/dev/null", ".log", 3));
 }
 
 /// Runs the daemon in the foreground until it is killed. The client starts it
