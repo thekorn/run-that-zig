@@ -18,6 +18,12 @@
 //
 // In both cases the kernel decides which instance accepts a connection, not
 // pm2's round-robin.
+//
+// On SIGINT or SIGTERM, unless the app handles the signal itself, the
+// preload stops accepting, lets requests in flight finish and then dies of
+// the signal, as a pm2 worker does on disconnect. Exiting at once would reset
+// connections this instance already took from the shared queue; anything
+// still queued goes to the other instances. kill_timeout still applies.
 'use strict';
 
 const fs = require('fs');
@@ -31,6 +37,7 @@ delete process.env.RTZ_LISTEN_FD;
 delete process.env.RTZ_LISTEN_PORT;
 // One Node handle per descriptor: only the first matching server gets it.
 let sharedUsed = false;
+const servers = new Set();
 
 // One line per event on fd 3: "listening" or "ready".
 function notify(msg) {
@@ -66,8 +73,27 @@ net.Server.prototype.listen = function (...args) {
     }
   }
   this.once('listening', () => notify('listening'));
+  servers.add(this);
+  this.once('close', () => servers.delete(this));
   return listen.apply(this, args);
 };
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, function drain() {
+    // The app's own handler decides what the signal does.
+    if (process.listenerCount(sig) > 1) return;
+    process.removeListener(sig, drain);
+    const die = () => process.kill(process.pid, sig);
+    let open = servers.size;
+    if (open === 0) return die();
+    for (const server of servers) {
+      server.close(() => {
+        if (--open === 0) die();
+      });
+      if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+    }
+  });
+}
 
 // pm2's wait_ready: the app calls process.send('ready') once it can serve.
 if (typeof process.send !== 'function') {

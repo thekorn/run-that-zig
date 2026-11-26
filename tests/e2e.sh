@@ -174,7 +174,11 @@ if command -v node >/dev/null; then
 cat > server.js <<'JS'
 const http = require('http');
 const delay = Number(process.env.READY_DELAY || 0);
-http.createServer((req, res) => res.end(`${process.env.NODE_APP_INSTANCE}:${process.pid}\n`))
+http.createServer((req, res) => {
+  // /block keeps this instance busy, so only another one can accept.
+  if (req.url === '/block') for (const end = Date.now() + 1000; Date.now() < end; );
+  res.end(`${process.env.NODE_APP_INSTANCE}:${process.pid}\n`);
+})
   .listen(Number(process.env.APP_PORT || process.env.PORT), () => {
     console.log(`listening ${process.env.NODE_APP_INSTANCE}`);
     if (delay) setTimeout(() => process.send('ready'), delay);
@@ -190,7 +194,9 @@ for id in $(web .pm_id | tr , ' '); do
 done
 check "each instance logs to its own -<id> file" "2" sh -c "cat '$RTZ_HOME'/logs/web2-out-*.log | grep -c listening"
 check "ls shows cluster mode" "2" sh -c "\"$RTZ\" ls | grep web2 | grep -c cluster"
-responders=$(for _ in $(seq 40); do curl -s localhost:18631; done | sort -u | wc -l)
+# The kernel picks the instance that accepts, often the same one many times
+# in a row, so keep one instance busy: the other must answer meanwhile.
+responders=$( (curl -s localhost:18631/block & sleep 0.3; for _ in 1 2 3; do curl -s -m 2 localhost:18631; done; wait) | sort -u | wc -l)
 (( responders == 2 )) && pass "both instances serve the shared port" || fail "both instances serve the shared port ($responders)"
 
 old=$(web .pid)
