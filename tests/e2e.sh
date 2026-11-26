@@ -231,14 +231,19 @@ check "scale to the current count is refused" "[RTZ][ERROR] Nothing to do" sh -c
 rtz delete web2 >/dev/null
 check "deleting the app frees its port" "000" sh -c "curl -s -o /dev/null -w '%{http_code}' -m 2 localhost:18631"
 
-# A port the app does not declare falls back to SO_REUSEPORT.
-APP_PORT=18634 rtz start server.js -i 2 --name undeclared >/dev/null
-wait_for "an undeclared port still starts every instance" '[.[] | select(.name=="undeclared") | .pm2_env.status] | join(",")' "online,online"
-sleep 1
-responders=$(for _ in $(seq 40); do curl -s localhost:18634; done | sort -u | wc -l)
-(( responders == 2 )) && pass "undeclared ports are shared with SO_REUSEPORT" || fail "undeclared ports are shared with SO_REUSEPORT ($responders)"
-check "the fallback instances do not crash" "0,0" field '[.[] | select(.name=="undeclared") | .pm2_env.restart_time | tostring] | join(",")'
-rtz delete undeclared >/dev/null
+# A port the app does not declare falls back to SO_REUSEPORT, which Node
+# supports only on Linux (macOS listen() fails with ENOTSUP).
+if [[ $(uname) == Linux ]]; then
+  APP_PORT=18634 rtz start server.js -i 2 --name undeclared >/dev/null
+  wait_for "an undeclared port still starts every instance" '[.[] | select(.name=="undeclared") | .pm2_env.status] | join(",")' "online,online"
+  sleep 1
+  responders=$(for _ in $(seq 40); do curl -s localhost:18634; done | sort -u | wc -l)
+  (( responders == 2 )) && pass "undeclared ports are shared with SO_REUSEPORT" || fail "undeclared ports are shared with SO_REUSEPORT ($responders)"
+  check "the fallback instances do not crash" "0,0" field '[.[] | select(.name=="undeclared") | .pm2_env.restart_time | tostring] | join(",")'
+  rtz delete undeclared >/dev/null
+else
+  echo "skip - undeclared ports use SO_REUSEPORT, which needs Linux"
+fi
 
 READY_DELAY=1000 PORT=18632 rtz start server.js -i 1 --name ready --wait-ready >/dev/null
 wait_for "wait_ready app online" '.[] | select(.name=="ready") | .pm2_env.status' online
