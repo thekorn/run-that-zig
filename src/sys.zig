@@ -210,6 +210,42 @@ pub fn listenUnix(path: []const u8) !fd_t {
     return fd;
 }
 
+/// A listening TCP socket on every address, as Node's listen(port): IPv6
+/// with IPv4 mapped in, or IPv4 only where IPv6 is unavailable.
+pub fn listenTcp(port: u16) !fd_t {
+    const v6only: u32 = if (builtin.os.tag.isDarwin()) 27 else 26;
+    const one: c_int = 1;
+    const zero: c_int = 0;
+    var fd = c.socket(c.AF.INET6, c.SOCK.STREAM, 0);
+    if (fd >= 0) {
+        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+        _ = c.setsockopt(fd, c.IPPROTO.IPV6, v6only, &zero, @sizeOf(c_int));
+        var addr: c.sockaddr.in6 = .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = @splat(0), .scope_id = 0 };
+        if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in6)) != 0) {
+            const e = errno();
+            close(fd);
+            if (e != .AFNOSUPPORT and e != .ADDRNOTAVAIL) return error.AddressInUse;
+            fd = -1;
+        }
+    }
+    if (fd < 0) {
+        fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        if (fd < 0) return error.SysCall;
+        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int));
+        var addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = 0 };
+        if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0) {
+            close(fd);
+            return error.AddressInUse;
+        }
+    }
+    setCloexec(fd);
+    if (c.listen(fd, 511) != 0) {
+        close(fd);
+        return error.SysCall;
+    }
+    return fd;
+}
+
 /// Finds an executable by name the way a shell does, using the given PATH.
 /// Names containing a slash are returned as-is when executable.
 pub fn which(gpa: std.mem.Allocator, name: []const u8, path_env: ?[]const u8) !?[]u8 {

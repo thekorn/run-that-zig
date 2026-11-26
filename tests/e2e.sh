@@ -175,7 +175,7 @@ cat > server.js <<'JS'
 const http = require('http');
 const delay = Number(process.env.READY_DELAY || 0);
 http.createServer((req, res) => res.end(`${process.env.NODE_APP_INSTANCE}:${process.pid}\n`))
-  .listen(Number(process.env.PORT), () => {
+  .listen(Number(process.env.APP_PORT || process.env.PORT), () => {
     console.log(`listening ${process.env.NODE_APP_INSTANCE}`);
     if (delay) setTimeout(() => process.send('ready'), delay);
   });
@@ -203,10 +203,9 @@ sleep 0.3
 rtz reload web2 >/dev/null
 touch reload.done; wait
 read -r fails ok < reload.result
-# Without net.ipv4.tcp_migrate_req=1 the kernel resets connections queued on
-# the old instance's socket when it closes (see src/cluster_preload.js).
-if [[ "$(cat /proc/sys/net/ipv4/tcp_migrate_req 2>/dev/null)" == 1 ]]; then allowed=0; else allowed=2; fi
-(( fails <= allowed && ok > 10 )) && pass "rolling reload drops no requests ($ok served, $fails reset, $allowed allowed)" || fail "rolling reload drops no requests ($fails failed, $ok served)"
+# The daemon holds the declared port's socket, so replacing instances never
+# closes it (whatever net.ipv4.tcp_migrate_req says).
+(( fails == 0 && ok > 10 )) && pass "rolling reload drops no requests ($ok served)" || fail "rolling reload drops no requests ($fails failed, $ok served)"
 new=$(web .pid); overlap=0
 for p in ${old//,/ }; do [[ ",$new," == *",$p,"* ]] && overlap=1; done
 (( overlap == 0 )) && pass "reload replaces every process" || fail "reload replaces every process ($old -> $new)"
@@ -224,6 +223,16 @@ rtz scale web2 +1 >/dev/null
 check "scale +N reuses the lowest free number" "2,3,0" web .pm2_env.NODE_APP_INSTANCE
 check "scale to the current count is refused" "[RTZ][ERROR] Nothing to do" sh -c "\"$RTZ\" scale web2 3 2>&1 >/dev/null"
 rtz delete web2 >/dev/null
+check "deleting the app frees its port" "000" sh -c "curl -s -o /dev/null -w '%{http_code}' -m 2 localhost:18631"
+
+# A port the app does not declare falls back to SO_REUSEPORT.
+APP_PORT=18634 rtz start server.js -i 2 --name undeclared >/dev/null
+wait_for "an undeclared port still starts every instance" '[.[] | select(.name=="undeclared") | .pm2_env.status] | join(",")' "online,online"
+sleep 1
+responders=$(for _ in $(seq 40); do curl -s localhost:18634; done | sort -u | wc -l)
+(( responders == 2 )) && pass "undeclared ports are shared with SO_REUSEPORT" || fail "undeclared ports are shared with SO_REUSEPORT ($responders)"
+check "the fallback instances do not crash" "0,0" field '[.[] | select(.name=="undeclared") | .pm2_env.restart_time | tostring] | join(",")'
+rtz delete undeclared >/dev/null
 
 READY_DELAY=1000 PORT=18632 rtz start server.js -i 1 --name ready --wait-ready >/dev/null
 wait_for "wait_ready app online" '.[] | select(.name=="ready") | .pm2_env.status' online

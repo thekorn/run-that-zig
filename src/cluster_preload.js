@@ -2,27 +2,35 @@
 // $RTZ_HOME/rtz-cluster.js and loads it with `node -r` into every
 // cluster-mode instance.
 //
-// TODO(cluster): this approach needs to be reconsidered. pm2 shares one port
-// between instances through Node's `cluster` module, run inside its Node
-// daemon. rtz instead runs each instance as its own supervised process, and
-// this preload makes every TCP listen() use SO_REUSEPORT so the instances can
-// bind the same port. Known limits:
-//   - Linux only, and Node >= 22.12 (older versions ignore `reusePort` and the
-//     second instance fails with EADDRINUSE).
-//   - The kernel spreads connections by hash, not round-robin like pm2.
-//   - When an old instance closes its socket during a reload, connections the
-//     kernel had already queued on that socket are reset, unless the host sets
-//     net.ipv4.tcp_migrate_req=1 (Linux 5.14+), which moves them to the other
-//     instances. pm2's cluster module has no such gap.
-// Alternatives: one Node primary per app using `cluster`, or rtz holding the
-// listening socket itself and passing it to the instances.
+// pm2 shares one port between instances through Node's `cluster` module, run
+// inside its Node daemon. rtz runs each instance as its own supervised
+// process instead:
+//
+// - For the port an app declares (`port`, `--port` or PORT), the daemon
+//   holds one listening socket and every instance inherits it as fd
+//   $RTZ_LISTEN_FD. This preload turns listen(PORT) into listen({ fd }), so
+//   all instances accept from the same queue and the port stays open while
+//   instances are replaced during a reload.
+// - Any other TCP listen() gets `reusePort`, so instances can still bind the
+//   same port. That needs Linux and Node >= 22.12, and a reload may reset
+//   connections queued on the old instance's socket unless the host sets
+//   net.ipv4.tcp_migrate_req=1.
+//
+// In both cases the kernel decides which instance accepts a connection, not
+// pm2's round-robin.
 'use strict';
 
 const fs = require('fs');
 const net = require('net');
 
 const fd = Number(process.env.RTZ_IPC_FD);
+const sharedFd = Number(process.env.RTZ_LISTEN_FD);
+const sharedPort = Number(process.env.RTZ_LISTEN_PORT);
 delete process.env.RTZ_IPC_FD;
+delete process.env.RTZ_LISTEN_FD;
+delete process.env.RTZ_LISTEN_PORT;
+// One Node handle per descriptor: only the first matching server gets it.
+let sharedUsed = false;
 
 // One line per event on fd 3: "listening" or "ready".
 function notify(msg) {
@@ -32,6 +40,8 @@ function notify(msg) {
     } catch (_) {}
   }
 }
+
+const anyHost = (h) => h === undefined || h === '' || h === '0.0.0.0' || h === '::';
 
 const listen = net.Server.prototype.listen;
 net.Server.prototype.listen = function (...args) {
@@ -46,8 +56,14 @@ net.Server.prototype.listen = function (...args) {
   } else if (first && typeof first === 'object' && first.port !== undefined && first.path === undefined) {
     args[0] = { ...first };
   }
-  if (args[0] && typeof args[0] === 'object' && args[0].port !== undefined && args[0].path === undefined) {
-    args[0].reusePort = true;
+  const opts = args[0];
+  if (opts && typeof opts === 'object' && opts.port !== undefined && opts.path === undefined) {
+    if (sharedFd > 0 && !sharedUsed && Number(opts.port) === sharedPort && anyHost(opts.host)) {
+      sharedUsed = true;
+      args[0] = { fd: sharedFd };
+    } else {
+      opts.reusePort = true;
+    }
   }
   this.once('listening', () => notify('listening'));
   return listen.apply(this, args);

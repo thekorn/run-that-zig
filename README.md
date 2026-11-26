@@ -99,14 +99,22 @@ instances. `rtz scale <name> N|+N|-N` sets, adds or removes instances.
 process, waits until it listens (or calls `process.send('ready')` with
 `--wait-ready`, up to `listen_timeout`, default 3000 ms), then stops the old one.
 
-> **TODO(cluster): this approach needs to be reconsidered.** pm2 shares a port
-> through Node's `cluster` module in its Node daemon. rtz runs every instance
-> as its own process and loads `src/cluster_preload.js` with `node -r`, which
-> makes TCP `listen()` use `SO_REUSEPORT`. That needs Linux and Node ≥ 22.12,
-> balances by kernel hash instead of round-robin, and during a reload resets
-> connections queued on the old socket unless the host sets
-> `net.ipv4.tcp_migrate_req=1`. Alternatives: one Node primary per app using
-> `cluster`, or rtz holding the listening socket and passing it to instances.
+How instances share a port: pm2 uses Node's `cluster` module in its Node
+daemon. rtz runs every instance as its own supervised process and loads
+`src/cluster_preload.js` with `node -r`:
+
+- For the port the app declares (`port`, `--port` or `PORT`), the daemon
+  opens one listening socket and every instance inherits it; the preload turns
+  `listen(PORT)` into a listen on that socket. Instances accept from the same
+  queue, and the socket stays open while a reload replaces them, so reloads
+  drop no connections. This works on Linux and macOS with any Node version.
+  Deleting the last app on the port closes it.
+- A port the app does not declare gets `SO_REUSEPORT` instead. That needs
+  Linux and Node ≥ 22.12, and a reload can reset connections queued on the old
+  instance's socket unless the host sets `net.ipv4.tcp_migrate_req=1`.
+
+Either way the kernel picks which instance accepts a connection, which is
+close to even but not pm2's strict round-robin.
 
 ## Watch mode
 

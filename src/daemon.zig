@@ -16,7 +16,7 @@ const timefmt = @import("timefmt.zig");
 const watch = @import("watch.zig");
 const logrotate = @import("logrotate.zig");
 
-/// Loaded with `node -r` into cluster-mode instances; see the TODO there.
+/// Loaded with `node -r` into cluster-mode instances to share their port.
 const cluster_preload = @embedFile("cluster_preload.js");
 
 const Allocator = std.mem.Allocator;
@@ -86,6 +86,8 @@ const Stream = struct {
     dead: bool = false,
 };
 
+const Listener = struct { port: u16, fd: c.fd_t };
+
 const Conn = struct {
     id: u64,
     fd: c.fd_t,
@@ -134,6 +136,9 @@ pub const Daemon = struct {
     pendings: std.ArrayList(Pending) = .empty,
     /// pm_ids waiting for their turn in a rolling reload.
     reload_queue: std.ArrayList(u32) = .empty,
+    /// Listening sockets the daemon holds for cluster apps' declared ports.
+    /// Instances inherit them, so a port stays open across reloads.
+    listeners: std.ArrayList(Listener) = .empty,
     next_id: u32 = 0,
     next_conn_id: u64 = 1,
     listen_fd: c.fd_t = -1,
@@ -595,6 +600,7 @@ pub const Daemon = struct {
         p.arena.deinit();
         p.arena = arena;
         p.cfg = cfg;
+        defer d.releaseListeners();
         p.out_path = out_path;
         p.err_path = err_path;
         p.log_path = log_path;
@@ -627,6 +633,7 @@ pub const Daemon = struct {
     }
 
     fn removeProc(d: *Daemon, p: *Proc) void {
+        defer d.releaseListeners();
         d.publishProcess(p, "delete");
         d.disableWatch(p);
         d.closeLogs(p);
@@ -701,6 +708,11 @@ pub const Daemon = struct {
             try env.put(a, iv, try std.fmt.allocPrint(a, "{d}", .{base + p.instance}));
         }
         if (cluster) try env.put(a, "RTZ_IPC_FD", "3");
+        const shared_fd: c.fd_t = if (cluster) d.sharedSocket(p) else -1;
+        if (shared_fd >= 0) {
+            try env.put(a, "RTZ_LISTEN_FD", "4");
+            try env.put(a, "RTZ_LISTEN_PORT", p.cfg.env.map.get("PORT").?);
+        }
         try env.put(a, "RTZ_HOME", d.home.root);
         var envp: std.ArrayList(?[*:0]const u8) = .empty;
         var eit = env.iterator();
@@ -736,9 +748,12 @@ pub const Daemon = struct {
             _ = c.dup2(devnull, 0);
             _ = c.dup2(out_pipe[1], 1);
             _ = c.dup2(err_pipe[1], 2);
-            if (msg_pipe[1] == 3) {
-                _ = c.fcntl(3, c.F.SETFD, @as(c_int, 0));
-            } else if (msg_pipe[1] >= 0) _ = c.dup2(msg_pipe[1], 3);
+            // Move both above the target numbers first so neither dup2
+            // overwrites the other; dup2 clears close-on-exec on the copy.
+            const msg_w = if (msg_pipe[1] >= 0) c.fcntl(msg_pipe[1], c.F.DUPFD, @as(c_int, 10)) else -1;
+            const listen_fd = if (shared_fd >= 0) c.fcntl(shared_fd, c.F.DUPFD, @as(c_int, 10)) else -1;
+            if (msg_w >= 0) _ = c.dup2(msg_w, 3);
+            if (listen_fd >= 0) _ = c.dup2(listen_fd, 4);
             if (c.chdir(cwd.ptr) == 0) _ = c.execve(argv_z[0].?, argv_z, envp_z);
             const e: i32 = c._errno().*;
             _ = c.write(exec_pipe[1], @ptrCast(&e), @sizeOf(i32));
@@ -872,6 +887,47 @@ pub const Daemon = struct {
             d.stopProc(p);
         } else {
             d.manualStart(p) catch {};
+        }
+    }
+
+    // -------------------------------------------------------------- sockets
+
+    /// The daemon-held socket for a cluster app's declared PORT, bound on
+    /// first use. -1 when the app declares no port or it cannot be bound;
+    /// the preload then falls back to SO_REUSEPORT.
+    fn sharedSocket(d: *Daemon, p: *Proc) c.fd_t {
+        const port_text = p.cfg.env.map.get("PORT") orelse return -1;
+        const port = std.fmt.parseInt(u16, std.mem.trim(u8, port_text, " "), 10) catch return -1;
+        if (port == 0) return -1;
+        for (d.listeners.items) |l| if (l.port == port) return l.fd;
+        const fd = sys.listenTcp(port) catch |e| {
+            dlog("App [{s}:{d}] could not bind port {d} ({s}); instances share it with SO_REUSEPORT instead", .{ p.cfg.name, p.pm_id, port, @errorName(e) });
+            return -1;
+        };
+        d.listeners.append(d.gpa, .{ .port = port, .fd = fd }) catch {
+            sys.close(fd);
+            return -1;
+        };
+        dlog("Listening on port {d} for cluster app {s}", .{ port, p.cfg.name });
+        return fd;
+    }
+
+    /// Closes sockets no cluster app declares any more.
+    fn releaseListeners(d: *Daemon) void {
+        var i: usize = 0;
+        outer: while (i < d.listeners.items.len) {
+            const l = d.listeners.items[i];
+            for (d.procs.items) |p| {
+                if (!isCluster(p)) continue;
+                const port = std.fmt.parseInt(u16, std.mem.trim(u8, p.cfg.env.map.get("PORT") orelse "", " "), 10) catch continue;
+                if (port == l.port) {
+                    i += 1;
+                    continue :outer;
+                }
+            }
+            dlog("Closing port {d}: no cluster app uses it", .{l.port});
+            sys.close(l.fd);
+            _ = d.listeners.orderedRemove(i);
         }
     }
 
