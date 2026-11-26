@@ -4,3 +4,4 @@ zig-out/
 devenv.local.nix
 devenv.local.yaml
 .amp/portals/*
+coverage.html

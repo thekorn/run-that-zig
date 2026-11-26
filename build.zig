@@ -13,6 +13,17 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    // Coverage with zig-cov (https://github.com/ericsssan/zcov), which passes
+    // these options; see README. The unit tests share this module, so both
+    // rtz and the tests get instrumented.
+    const coverage = b.option(bool, "coverage", "Instrument rtz and its tests for zig-cov") orelse false;
+    const coverage_rt = b.option([]const u8, "coverage-rt", "Path to zig-cov-rt.o");
+    if (coverage) {
+        exe.use_llvm = true;
+        exe.root_module.fuzz = true;
+        exe.root_module.addCSourceFile(.{ .file = b.path("tests/coverage_stubs.c") });
+        if (coverage_rt) |p| exe.root_module.addObjectFile(.{ .cwd_relative = p });
+    }
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -25,6 +36,7 @@ pub fn build(b: *std.Build) void {
         // Lists each test with its time; see the header of test_runner.zig.
         .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
     });
+    unit_tests.use_llvm = exe.use_llvm;
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
