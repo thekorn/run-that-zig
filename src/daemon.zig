@@ -523,7 +523,7 @@ pub const Daemon = struct {
     fn readProcSample(d: *Daemon, pid: c.pid_t) ?struct { cpu_ns: u64, rss_bytes: u64 } {
         if (builtin.os.tag.isDarwin()) {
             var info: ProcTaskInfo = undefined;
-            if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, @sizeOf(ProcTaskInfo)) != @sizeOf(ProcTaskInfo)) return null;
+            if (proc_pidinfo(pid, proc_pidtaskinfo, 0, &info, @sizeOf(ProcTaskInfo)) != @sizeOf(ProcTaskInfo)) return null;
             // CPU times are in mach absolute time units.
             var tb: c.mach_timebase_info_data = undefined;
             if (c.mach_timebase_info(&tb) != 0 or tb.denom == 0) return null;
@@ -1071,7 +1071,7 @@ pub const Daemon = struct {
         for (d.procs.items) |p| if (std.mem.eql(u8, p.cfg.name, name)) {
             p.cfg.instances = @intCast(count + delta);
         };
-        return d.defer_(conn, req, js, ids.items);
+        return d.deferReply(conn, req, js, ids.items);
     }
 
     // ----------------------------------------------------------------- logs
@@ -1341,7 +1341,7 @@ pub const Daemon = struct {
         if (eq(u8, m, "kill")) {
             dlog("RTZ is being killed via kill method", .{});
             d.beginKill();
-            return d.defer_(conn, req, js, try d.allIds(req.a));
+            return d.deferReply(conn, req, js, try d.allIds(req.a));
         }
         if (eq(u8, m, "save")) {
             try d.save();
@@ -1381,7 +1381,7 @@ pub const Daemon = struct {
                 p.after_stop = .none;
                 d.stopProc(p);
             };
-            return d.defer_(conn, req, js, ids);
+            return d.deferReply(conn, req, js, ids);
         }
         if (eq(u8, m, "restart") or eq(u8, m, "reload")) {
             if (req.params.get("config")) |cfg| {
@@ -1406,7 +1406,7 @@ pub const Daemon = struct {
                 }
             };
             d.pumpReload();
-            return d.defer_(conn, req, js, ids);
+            return d.deferReply(conn, req, js, ids);
         }
         if (eq(u8, m, "delete")) {
             for (ids) |id| if (d.byId(id)) |p| {
@@ -1414,7 +1414,7 @@ pub const Daemon = struct {
                 d.stopProc(p);
                 d.settleStopped(p);
             };
-            return d.defer_(conn, req, js, ids);
+            return d.deferReply(conn, req, js, ids);
         }
         if (eq(u8, m, "reset")) {
             for (ids) |id| if (d.byId(id)) |p| {
@@ -1480,7 +1480,7 @@ pub const Daemon = struct {
         return .replied;
     }
 
-    fn defer_(d: *Daemon, conn: *Conn, req: Req, js: *Stringify, ids: []const u32) !Outcome {
+    fn deferReply(d: *Daemon, conn: *Conn, req: Req, js: *Stringify, ids: []const u32) !Outcome {
         const pd: Pending = .{ .conn_id = conn.id, .req_id = req.id, .ids = try d.gpa.dupe(u32, ids) };
         if (d.pendingDone(pd)) {
             d.gpa.free(pd.ids);
@@ -1695,7 +1695,7 @@ pub fn run(gpa: Allocator, home: paths.Home) !void {
 }
 
 // libproc's PROC_PIDTASKINFO (sys/proc_info.h); std.c does not declare it.
-const PROC_PIDTASKINFO = 4;
+const proc_pidtaskinfo = 4;
 const ProcTaskInfo = extern struct {
     virtual_size: u64,
     resident_size: u64,

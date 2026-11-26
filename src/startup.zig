@@ -1,7 +1,6 @@
 //! `rtz startup` / `rtz unstartup`: boot scripts that run `rtz resurrect`,
 //! following pm2's lib/API/Startup.js and its systemd and launchd templates.
 const std = @import("std");
-const builtin = @import("builtin");
 const sys = @import("sys.zig");
 
 const Allocator = std.mem.Allocator;

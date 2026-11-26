@@ -1,4 +1,5 @@
 const std = @import("std");
+const zlinter = @import("zlinter");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -46,4 +47,26 @@ pub fn build(b: *std.Build) void {
     e2e.addArtifactArg(exe);
     e2e.has_side_effects = true;
     b.step("e2e", "Run end-to-end daemon tests").dependOn(&e2e.step);
+
+    // The rule set zlinter's README recommends; see RULES.md in zlinter for more.
+    // Short names such as `a` for an allocator are idiomatic here, so the
+    // minimum name length checks are off.
+    const lint_step = b.step("lint", "Lint source code with zlinter");
+    lint_step.dependOn(step: {
+        var builder = zlinter.builder(b, .{});
+        builder.addRule(.{ .builtin = .field_naming }, .{
+            .error_field_min_len = .off,
+            .enum_field_min_len = .off,
+            .struct_field_min_len = .off,
+            .union_field_min_len = .off,
+        });
+        builder.addRule(.{ .builtin = .declaration_naming }, .{ .decl_name_min_len = .off });
+        builder.addRule(.{ .builtin = .function_naming }, .{});
+        builder.addRule(.{ .builtin = .file_naming }, .{});
+        builder.addRule(.{ .builtin = .switch_case_ordering }, .{});
+        builder.addRule(.{ .builtin = .no_unused }, .{});
+        builder.addRule(.{ .builtin = .no_deprecated }, .{});
+        builder.addRule(.{ .builtin = .no_orelse_unreachable }, .{});
+        break :step builder.build();
+    });
 }

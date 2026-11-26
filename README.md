@@ -14,6 +14,7 @@ systemd, openrc and launchd.
 zig build              # zig-out/bin/rtz
 zig build test         # unit tests
 zig build e2e          # end-to-end tests against a real daemon (needs bash, jq)
+zig build lint         # zlinter (https://github.com/kurtwagner/zlinter)
 ```
 
 With [devenv](https://devenv.sh), `devenv shell` provides Zig 0.17.1, ZLS,
