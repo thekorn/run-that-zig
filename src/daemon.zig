@@ -72,6 +72,9 @@ const Proc = struct {
     reload: enum { none, waiting, stopping_old } = .none,
     /// Monotonic deadline of the current reload phase.
     reload_deadline: ?i64 = null,
+    /// cron_restart, parsed, and its next match in wall-clock seconds.
+    cron: ?logrotate.Cron = null,
+    next_cron: ?i64 = null,
 };
 
 const Stream = struct {
@@ -279,6 +282,7 @@ pub const Daemon = struct {
             if (p.kill_deadline) |t| next = @min(next, t);
             if (p.watch_restart_at) |t| next = @min(next, t);
             if (p.reload_deadline) |t| next = @min(next, t);
+            if (p.next_cron) |t| next = @min(next, now + t * 1000 - sys.realtimeMs());
         }
         return @intCast(std.math.clamp(next - now, 0, 1000));
     }
@@ -457,8 +461,16 @@ pub const Daemon = struct {
             };
             if (p.watch_restart_at) |t| if (now >= t) {
                 p.watch_restart_at = null;
-                d.watchRestart(p);
+                d.restartNow(p);
             };
+            if (p.next_cron) |t| {
+                const wall_s = @divFloor(sys.realtimeMs(), 1000);
+                if (wall_s >= t) {
+                    p.next_cron = p.cron.?.next(wall_s);
+                    dlog("App [{s}:{d}] cron restart ({s})", .{ p.cfg.name, p.pm_id, p.cfg.cron_restart.? });
+                    d.restartNow(p);
+                }
+            }
             if (p.kill_deadline) |t| if (now >= t) {
                 p.kill_deadline = null;
                 if (p.pid > 0) {
@@ -605,6 +617,10 @@ pub const Daemon = struct {
         p.err_path = err_path;
         p.log_path = log_path;
         p.pid_path = pid_path;
+        // As pm2's registerCron, a new config re-registers the job.
+        p.cron = if (cfg.cron_restart) |pat| logrotate.Cron.parse(app.cronAlias(pat)) catch null else null;
+        p.next_cron = if (p.cron) |cr| cr.next(@divFloor(sys.realtimeMs(), 1000)) else null;
+        if (p.cron != null) dlog("Registering a cron job on: {d}", .{p.pm_id});
     }
 
     fn closeLogs(_: *Daemon, p: *Proc) void {
@@ -880,7 +896,9 @@ pub const Daemon = struct {
 
     /// pm2's restartProcessName: restart a running app, start a stopped or
     /// errored one, leave one that is stopping alone.
-    fn watchRestart(d: *Daemon, p: *Proc) void {
+    /// Restarts a running app, or starts a stopped one, for a file change or
+    /// a cron match.
+    fn restartNow(d: *Daemon, p: *Proc) void {
         if (p.status == .stopping or p.after_stop != .none) return;
         if (p.pid > 0) {
             p.after_stop = .restart;

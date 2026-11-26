@@ -149,6 +149,14 @@ check "no restart before watch_delay" "0" field '.[] | select(.name=="slow") | .
 wait_for "restart after watch_delay" '.[] | select(.name=="slow") | .pm2_env.restart_time' 1 3
 rtz delete slow >/dev/null
 
+# --- cron_restart --------------------------------------------------------------
+rtz start "sleep 1000" --name cron -c "*/2 * * * * *" >/dev/null
+wait_for "cron_restart restarts the app on schedule" '.[] | select(.name=="cron") | .pm2_env.restart_time > 0' true 5
+check "stop warns that the cron is still up" "[RTZ][WARN] App cron stopped but CRON RESTART is still UP */2 * * * * *" sh -c "\"$RTZ\" stop cron 2>&1 >/dev/null"
+wait_for "the cron starts a stopped app again" '.[] | select(.name=="cron") | .pm2_env.status' online 5
+rtz delete cron >/dev/null
+check "a bad cron pattern is refused" "[RTZ][ERROR] Cron pattern error: invalid field in '61 * * * *'" sh -c "\"$RTZ\" start 'sleep 5' --name badcron --cron '61 * * * *' 2>&1 >/dev/null"
+
 # --- ecosystem file: env_<name>, --only, namespace -------------------------
 cat > ecosystem.json <<EOF
 { "apps": [

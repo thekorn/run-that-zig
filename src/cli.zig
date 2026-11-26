@@ -143,6 +143,8 @@ const specs = [_]Spec{
     .{ .long = "wait-ready", .key = "wait_ready", .kind = .flag },
     .{ .long = "listen-timeout", .key = "listen_timeout" },
     .{ .long = "instance-var", .key = "instance_var" },
+    .{ .long = "cron", .short = 'c', .key = "cron_restart" },
+    .{ .long = "cron-restart", .key = "cron_restart" },
     // Options of rtz itself rather than of an app.
     .{ .long = "env", .key = "@env" },
     .{ .long = "user", .short = 'u', .key = "@user" },
@@ -474,6 +476,7 @@ const usage =
     \\  --merge-logs, --disable-logs, --env, --only, -f/--force, -- <script args>
     \\  --watch[=paths], --ignore-watch <patterns>, --watch-delay <secs|Nms>
     \\  -i/--instances <N|max|-N>, --wait-ready, --listen-timeout, --instance-var
+    \\  -c/--cron/--cron-restart <pattern>  restart on a cron schedule ("0" turns it off)
     \\  (Node/Bun scripts with instances run in cluster mode; `reload` is rolling)
     \\
     \\Startup options: -u/--user <name>, --hp <home>, --service-name <name>, --wait-ip
@@ -801,6 +804,11 @@ fn reportIds(action: []const u8, target: []const u8, list: Value) void {
     for (list.array.items, 0..) |p, i| w.print("{s}{d}", .{ if (i > 0) ", " else "", fint(p, "pm_id") }) catch {};
     msg("Applying action {s} on app [{s}](ids: [ {s} ])", .{ action, target, w.buffered() });
     for (list.array.items) |p| msg("[{s}]({d}) ✓", .{ fstr(p, "name"), fint(p, "pm_id") });
+    // As pm2: the cron still starts a stopped app.
+    if (std.mem.eql(u8, action, "stopProcessId")) for (list.array.items) |p| {
+        const cron = fstr(field(p, "pm2_env"), "cron_restart");
+        if (cron.len > 0) config.warn("App {s} stopped but CRON RESTART is still UP {s}", .{ fstr(p, "name"), cron });
+    };
 }
 
 fn cmdStart(x: Ctx) !void {

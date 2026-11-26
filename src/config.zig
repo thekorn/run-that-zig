@@ -6,6 +6,7 @@ const sys = @import("sys.zig");
 const app = @import("app.zig");
 const paths = @import("paths.zig");
 const yaml = @import("yaml.zig");
+const Cron = @import("logrotate.zig").Cron;
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -252,6 +253,17 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     if (try getNum(a, obj, "exp_backoff_restart_delay", parseDuration)) |n| cfg.exp_backoff_restart_delay = n;
     if (try getNum(a, obj, "kill_timeout", parseDuration)) |n| cfg.kill_timeout = n;
     if (try getNum(a, obj, "max_memory_restart", parseSize)) |n| cfg.max_memory_restart = n;
+    // pm2's determineCron: "0" disables, anything else must parse.
+    if (try getString(a, obj, &.{ "cron_restart", "cron" })) |s| {
+        const t = std.mem.trim(u8, s, " ");
+        if (t.len > 0 and !std.mem.eql(u8, t, "0")) {
+            _ = Cron.parse(app.cronAlias(t)) catch |e| return invalid("Cron pattern error: {s} in '{s}'", .{ switch (e) {
+                error.WrongFieldCount => "expected 5 or 6 fields",
+                error.BadField => "invalid field",
+            }, t });
+            cfg.cron_restart = t;
+        }
+    }
     if (try getString(a, obj, &.{"kill_signal"})) |s| {
         if (sys.signalFromName(s) == null) return invalid("unknown kill_signal {s}", .{s});
         cfg.kill_signal = s;
@@ -443,6 +455,14 @@ test "resolve applies pm2 naming, interpreter and env rules" {
     try std.testing.expectEqual(@as(u64, 2000), w.watch_delay);
     const off = try resolve(a, try parseObj(a, "{\"script\":\"true\",\"watch\":false}"), ctx);
     try std.testing.expect(!off.watch and off.ignore_watch == null);
+
+    // cron_restart (or pm2's alias cron): "0" disables, bad patterns fail.
+    const cr = try resolve(a, try parseObj(a, "{\"script\":\"true\",\"cron\":\"@Daily\"}"), ctx);
+    try std.testing.expectEqualStrings("@Daily", cr.cron_restart.?);
+    try std.testing.expectEqualStrings("0 0 * * *", app.cronAlias(cr.cron_restart.?));
+    try std.testing.expectEqual(null, (try resolve(a, try parseObj(a, "{\"script\":\"true\",\"cron_restart\":0}"), ctx)).cron_restart);
+    try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"script\":\"true\",\"cron_restart\":\"* * *\"}"), ctx));
+    try std.testing.expectEqualStrings("Cron pattern error: expected 5 or 6 fields in '* * *'", err_msg);
 
     try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"script\":\"no-such-binary-xyz\"}"), ctx));
     try std.testing.expect(std.mem.startsWith(u8, err_msg, "Script not found"));

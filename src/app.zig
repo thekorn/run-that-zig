@@ -52,6 +52,9 @@ pub const AppConfig = struct {
     wait_ready: bool = false,
     /// Milliseconds a reload waits for the new instance before going on.
     listen_timeout: u64 = 3000,
+    /// Cron pattern (pm2's `cron_restart`); the daemon restarts the app, or
+    /// starts it if stopped, each time it matches. Null when unset or "0".
+    cron_restart: ?[]const u8 = null,
     log_date_format: ?[]const u8 = null,
     /// False gives each instance its own log files, suffixed with its pm_id.
     merge_logs: bool = true,
@@ -64,6 +67,17 @@ pub const AppConfig = struct {
     pm_log_path: ?[]const u8 = null,
     pm_pid_path: ?[]const u8 = null,
 };
+
+/// The @ shorthands of croner, pm2's cron library, as five-field patterns.
+pub fn cronAlias(pattern: []const u8) []const u8 {
+    const aliases = [_]struct { []const u8, []const u8 }{
+        .{ "@yearly", "0 0 1 1 *" }, .{ "@annually", "0 0 1 1 *" }, .{ "@monthly", "0 0 1 * *" },
+        .{ "@weekly", "0 0 * * 0" }, .{ "@daily", "0 0 * * *" },    .{ "@hourly", "0 * * * *" },
+    };
+    const t = std.mem.trim(u8, pattern, " \t");
+    for (aliases) |al| if (std.ascii.eqlIgnoreCase(t, al[0])) return al[1];
+    return t;
+}
 
 /// Parses durations the way pm2 accepts them: plain milliseconds, or a number
 /// with ms, s, m or h.

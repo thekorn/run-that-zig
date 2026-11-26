@@ -63,7 +63,7 @@ with `node`), and use pm2's keys: `script`, `args`, `interpreter`, `interpreter_
 `restart_delay`, `exp_backoff_restart_delay`, `kill_timeout`,
 `max_memory_restart`, `stop_exit_codes`, `time`, `log_date_format`,
 `out_file`, `error_file`, `log_file`, `pid_file`, `merge_logs`, `disable_logs`,
-`watch`, `ignore_watch`, `watch_delay`, `instances`, `exec_mode`,
+`watch`, `ignore_watch`, `watch_delay`, `cron_restart`, `instances`, `exec_mode`,
 `instance_var`, `increment_var`, `wait_ready`, `listen_timeout`.
 
 YAML is read by rtz's own parser, with the types js-yaml (pm2's parser) gives
@@ -125,8 +125,18 @@ daemon. rtz runs every instance as its own supervised process and loads
   Linux and Node ≥ 22.12, and a reload can reset connections queued on the old
   instance's socket unless the host sets `net.ipv4.tcp_migrate_req=1`.
 
-Either way the kernel picks which instance accepts a connection, which is
-close to even but not pm2's strict round-robin.
+Either way the kernel picks which instance accepts a connection, not pm2's
+round-robin: under light load one instance may take most connections.
+
+## Cron restart
+
+`cron_restart` (or `-c/--cron/--cron-restart`) restarts the app each time
+the pattern matches, as pm2 does with croner: five fields, or six with
+seconds first, in local time, plus `@yearly`, `@annually`, `@monthly`,
+`@weekly`, `@daily` and `@hourly`. An app stopped with `rtz stop` is started
+again at the next match (rtz warns about this); `delete` removes the
+schedule and `0` turns it off. An invalid pattern fails `start` with
+`Cron pattern error`.
 
 ## Watch mode
 
