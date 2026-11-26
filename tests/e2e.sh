@@ -302,6 +302,47 @@ grep -q "to stderr" stream.txt && pass "logs streams stderr too" || fail "logs s
 rtz flush eco-a >/dev/null
 check "flush empties the log files" "0" sh -c "cat \"$RTZ_HOME/logs/eco-a-out.log\" \"$RTZ_HOME/logs/eco-a-error.log\" | wc -c"
 
+# --- log rotation (built-in pm2-logrotate) ---------------------------------
+cat > counter.sh <<'EOF'
+#!/bin/bash
+i=0; while true; do i=$((i + 1)); echo "$i padding padding padding"; sleep 0.005; done
+EOF
+chmod +x counter.sh
+check "install writes the module defaults" "10M 30 false" sh -c "\"$RTZ\" install pm2-logrotate >/dev/null && jq -r '.\"pm2-logrotate\" | \"\(.max_size) \(.retain) \(.compress)\"' \"$RTZ_HOME/module_conf.json\""
+check "get reads one setting" "[RTZ] Value for module pm2-logrotate key retain: 30" rtz get pm2-logrotate:retain
+rtz set pm2-logrotate:max_size 2K >/dev/null
+rtz set pm2-logrotate:workerInterval 1 >/dev/null
+rtz set pm2-logrotate:retain all >/dev/null
+rtz start counter.sh --name counter >/dev/null
+rtz start counter.sh -i 2 --name pair >/dev/null
+sleep 3.5
+rtz stop counter pair >/dev/null
+for id in $(field '[.[] | select(.name=="pair") | .pm_id | tostring] | join(" ")'); do
+  ls "$RTZ_HOME/logs/pair-out-${id}__"*.log >/dev/null 2>&1 && pass "instance $id's -$id log is rotated under its own name" || fail "instance $id's -$id log is rotated under its own name ($(ls "$RTZ_HOME/logs" | grep pair | tr '\n' ' '))"
+  cat "$RTZ_HOME/logs/pair-out-$id"*.log | cut -d' ' -f1 | sort -n | uniq > pair.txt
+  check "instance $id's rotated logs keep every line once" "1 $(cat "$RTZ_HOME/logs/pair-out-$id"*.log | wc -l)" sh -c "echo \$(head -1 pair.txt) \$(tail -1 pair.txt)"
+done
+rtz delete pair >/dev/null
+copies=$(ls "$RTZ_HOME"/logs/counter-out__*.log 2>/dev/null | wc -l)
+(( copies >= 2 )) && pass "files over max_size are rotated each workerInterval" || fail "files over max_size are rotated each workerInterval ($copies copies)"
+cat "$RTZ_HOME"/logs/counter-out*.log | cut -d' ' -f1 | sort -n > lines.txt
+check "rotation loses and repeats no line" "1 $(wc -l < lines.txt)" sh -c "echo \$(head -1 lines.txt) \$(tail -1 lines.txt)"
+check "lines are unique" "$(wc -l < lines.txt)" sh -c "uniq lines.txt | wc -l"
+rtz set pm2-logrotate:max_size 100M >/dev/null
+rtz set pm2-logrotate:compress true >/dev/null
+rtz set pm2-logrotate:retain 2 >/dev/null
+rtz set pm2-logrotate:dateFormat "YYYY-MM-DD_HH-mm-ss-SSS" >/dev/null
+rtz set pm2-logrotate:rotateInterval "* * * * * *" >/dev/null
+rtz restart counter >/dev/null
+sleep 2.5
+check "rotateInterval rotates into valid gzip files" "ok" sh -c "ls \"$RTZ_HOME\"/logs/counter-out__*.log.gz >/dev/null 2>&1 && gzip -t \"$RTZ_HOME\"/logs/counter-out__*.log.gz && echo ok"
+check "retain keeps the newest copies" "2" sh -c "ls \"$RTZ_HOME\"/logs/ | grep -c '^counter-out__'"
+rtz uninstall pm2-logrotate >/dev/null
+sleep 1.2
+before=$(ls "$RTZ_HOME"/logs | wc -l); sleep 2; after=$(ls "$RTZ_HOME"/logs | wc -l)
+check "uninstall stops rotating" "$before" echo "$after"
+rtz delete counter >/dev/null
+
 # --- daemon survives SIGTERM gracefully ------------------------------------
 dpid=$(cat "$RTZ_HOME/rtz.pid")
 apppid=$(field '.[] | select(.name=="eco-b") | .pid')

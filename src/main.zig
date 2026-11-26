@@ -21,5 +21,7 @@ test {
     _ = @import("daemon.zig");
     _ = @import("watch.zig");
     _ = @import("yaml.zig");
+    _ = @import("logrotate.zig");
+    _ = @import("modconf.zig");
     _ = cli;
 }

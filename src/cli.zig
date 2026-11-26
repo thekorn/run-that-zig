@@ -8,6 +8,8 @@ const paths = @import("paths.zig");
 const config = @import("config.zig");
 const daemon = @import("daemon.zig");
 const timefmt = @import("timefmt.zig");
+const modconf = @import("modconf.zig");
+const logrotate = @import("logrotate.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -452,6 +454,11 @@ const usage =
     \\  pid [name]                         print pids
     \\  ping                               ping the daemon, starting it if needed
     \\  kill                               stop all processes and the daemon
+    \\  install|uninstall pm2-logrotate    turn the built-in log rotation on or off
+    \\  set <module:key> <value>           change a module setting
+    \\  unset <key>                        remove a setting ("all" for every one)
+    \\  get [key]|conf|config <key> [value]
+    \\                                     show or change module settings
     \\
     \\Start options: --name, --namespace, --interpreter, --interpreter-args, --cwd,
     \\  --max-restarts, --min-uptime, --restart-delay, --exp-backoff-restart-delay,
@@ -589,7 +596,79 @@ pub fn run(a: Allocator, argv: []const []const u8, env: *const std.process.Envir
         msg("[v] RTZ Daemon Stopped", .{});
         return;
     }
+    for ([_][]const u8{ "set", "unset", "get", "conf", "config", "install", "module:install", "uninstall", "module:uninstall" }) |name| {
+        if (eq(u8, cmd, name)) return cmdModuleConf(x, cmd);
+    }
     return printErr("unknown command '{s}'. Run `rtz help`.", .{cmd});
+}
+
+/// pm2's module commands for the built-in pm2-logrotate, editing
+/// module_conf.json and telling a running daemon to reread it.
+fn cmdModuleConf(x: Ctx, cmd: []const u8) !void {
+    const a = x.a;
+    const eq = std.mem.eql;
+    const pos = x.p.positional.items;
+    const w = x.out.w();
+    var root = modconf.load(a, x.home.module_conf) catch return printErr("{s} is not valid JSON", .{x.home.module_conf});
+
+    if (eq(u8, cmd, "install") or eq(u8, cmd, "module:install") or eq(u8, cmd, "uninstall") or eq(u8, cmd, "module:uninstall")) {
+        if (pos.len == 0) return printErr("missing required argument 'module'", .{});
+        if (!eq(u8, pos[0], logrotate.module_name)) return printErr("Unknown module {s}: rtz has only the built-in {s}", .{ pos[0], logrotate.module_name });
+        const installing = eq(u8, cmd, "install") or eq(u8, cmd, "module:install");
+        if (installing) {
+            try modconf.install(a, &root);
+        } else if (!try modconf.uninstall(a, &root)) {
+            return printErr("Unknown module", .{});
+        }
+        try sys.mkdirP(a, x.home.root);
+        try modconf.save(a, x.home.module_conf, root);
+        if (installing) {
+            var cl = try x.client();
+            _ = try cl.call("reloadModuleConf", .{});
+            msg("[Module] Module successfully installed and launched", .{});
+            msg("[Module] Checkout module options: `$ rtz conf`", .{});
+        } else {
+            notifyDaemon(x);
+            msg("[Module] Module {s} uninstalled", .{logrotate.module_name});
+        }
+        return;
+    }
+
+    const is_set = eq(u8, cmd, "set") or (eq(u8, cmd, "config") and pos.len >= 2);
+    if (is_set or eq(u8, cmd, "unset")) {
+        if (pos.len == 0) return printErr("missing required argument 'key'", .{});
+        if (is_set and pos.len < 2) return printErr("missing required argument 'value'", .{});
+        const parts = modconf.splitKey(a, pos[0]) catch return printErr("invalid key {s}", .{pos[0]});
+        if (is_set) {
+            if (try modconf.get(a, root, pos[0])) |old| if (old == .string and parts.len == 1)
+                msg("Replacing current value key {s} by {s}", .{ pos[0], pos[1] });
+            try modconf.set(a, &root, pos[0], .{ .string = pos[1] });
+        } else _ = try modconf.unset(a, &root, pos[0]);
+        try sys.mkdirP(a, x.home.root);
+        try modconf.save(a, x.home.module_conf, root);
+        notifyDaemon(x);
+        if (is_set and parts.len > 1) msg("Setting changed", .{});
+        return modconf.display(a, w, root, if (is_set and parts.len > 1) parts[0] else null);
+    }
+
+    // get, conf, config <key>: `conf` shows everything, as in pm2.
+    const key: ?[]const u8 = if (pos.len > 0 and !eq(u8, cmd, "conf") and !eq(u8, pos[0], "all")) pos[0] else null;
+    if (eq(u8, cmd, "config") and pos.len == 0) return printErr("missing required argument 'key'", .{});
+    const k = key orelse return modconf.display(a, w, root, null);
+    const parts = modconf.splitKey(a, k) catch return printErr("invalid key {s}", .{k});
+    const value = try modconf.get(a, root, k) orelse return printErr("Unknown key", .{});
+    if (parts.len == 1) {
+        try modconf.display(a, w, root, k);
+        return w.writeAll("Modules configuration. Copy/Paste line to edit values.\n");
+    }
+    msg("Value for module {s} key {s}: {s}", .{ parts[0], parts[1], try modconf.valueText(a, value) });
+}
+
+/// Makes a running daemon reread module_conf.json; one that is not running
+/// reads it when it starts.
+fn notifyDaemon(x: Ctx) void {
+    var cl = (connect(x.a, x.home, false) catch return) orelse return;
+    _ = cl.call("reloadModuleConf", .{}) catch {};
 }
 
 fn isNumber(s: []const u8) bool {

@@ -5,7 +5,7 @@ It keeps pm2's user-facing side (commands, options, ecosystem files, log
 layout and `jlist` output) and uses its own daemon protocol and home directory.
 
 Status: the daemon/runner works on Linux and macOS in fork mode, with watch
-mode, and on Linux in cluster mode. Log rotation and startup scripts are not
+mode and log rotation, and on Linux in cluster mode. Startup scripts are not
 done yet.
 
 ## Build and test
@@ -47,7 +47,8 @@ rtz start examples/ecosystem.yml --env production
 Supported commands: `start`, `stop`, `restart`, `reload`, `delete`, `list`
 (`ls`, `l`, `ps`, `status`), `jlist`, `prettylist`, `describe`, `logs`,
 `flush`, `reloadLogs`, `save`, `resurrect`, `reset`, `sendSignal`, `pid`,
-`ping`, `kill`. Run `rtz help` for the start options.
+`ping`, `kill`, and the module commands `install`, `uninstall`, `set`, `unset`,
+`get`, `conf`, `config`. Run `rtz help` for the start options.
 
 Targets work as in pm2: an id, a name, a namespace, `all`, or a config file.
 Ecosystem files can be JSON, YAML (`.yml`/`.yaml`) or `.config.js` (evaluated
@@ -104,6 +105,37 @@ Unlike pm2, the app's own log and pid files never trigger a restart, even
 when they sit inside the watched directory. It uses inotify on Linux and
 kqueue on macOS, where every watched file and directory holds a descriptor.
 
+## Log rotation
+
+pm2-logrotate is built into the daemon instead of running as a module app.
+Turn it on and configure it with pm2's commands and the module's own keys,
+which are stored in `$RTZ_HOME/module_conf.json` like `~/.pm2/module_conf.json`:
+
+```sh
+rtz install pm2-logrotate              # writes the defaults below and starts rotating
+rtz set pm2-logrotate:max_size 50M
+rtz set pm2-logrotate:compress true
+rtz conf                               # shows every setting as a `set` line
+rtz uninstall pm2-logrotate            # stops rotating, keeps the settings
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max_size` | `10M` | rotate a file once it reaches this size (`K`, `M`, `G` suffixes) |
+| `retain` | `30` | rotated copies to keep per file (`all` keeps them all) |
+| `compress` | `false` | gzip rotated copies |
+| `dateFormat` | `YYYY-MM-DD_HH-mm-ss` | date in rotated names (dayjs tokens) |
+| `workerInterval` | `30` | seconds between size checks |
+| `rotateInterval` | `0 0 * * *` | cron (5 fields, or 6 with seconds) to rotate every non-empty log |
+| `TZ` | local | time zone of `dateFormat` |
+| `rotateModule` | `true` | accepted; rtz has no other modules |
+
+As in pm2-logrotate 3.x, `logs/web-out.log` is copied to
+`logs/web-out__2026-11-25_00-00-00.log` (`.log.gz` when compressed) and then
+emptied. Each app's actual out, error and combined log paths are rotated, and
+the size check also covers `rtz.log`. Because the daemon itself writes every
+log line, no line is lost between the copy and the truncate.
+
 ## How the daemon works
 
 The first command starts a detached daemon (`rtz __daemon`). It is a single
@@ -132,6 +164,7 @@ Files under `$RTZ_HOME` (default `~/.rtz`), laid out like `~/.pm2`:
 | `logs/<name>-out.log`, `logs/<name>-error.log` | app output |
 | `pids/<name>-<id>.pid` | app pids |
 | `dump.rtz` | `rtz save` output, read by `rtz resurrect` |
+| `module_conf.json` | `rtz set` values and installed modules |
 
 Protocol: one JSON object per line. A request is
 `{"id":1,"method":"stop","params":{"target":"web"}}` and gets one reply,

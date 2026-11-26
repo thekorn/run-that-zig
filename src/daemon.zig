@@ -14,6 +14,7 @@ const app = @import("app.zig");
 const paths = @import("paths.zig");
 const timefmt = @import("timefmt.zig");
 const watch = @import("watch.zig");
+const logrotate = @import("logrotate.zig");
 
 /// Loaded with `node -r` into cluster-mode instances; see the TODO there.
 const cluster_preload = @embedFile("cluster_preload.js");
@@ -116,7 +117,7 @@ fn onSignal(sig: c.SIG) callconv(.c) void {
     c._errno().* = saved;
 }
 
-fn dlog(comptime fmt: []const u8, args: anytype) void {
+pub fn dlog(comptime fmt: []const u8, args: anytype) void {
     var buf: [4096]u8 = undefined;
     var tb: [32]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
@@ -143,6 +144,7 @@ pub const Daemon = struct {
     page_size: u64 = 4096,
     err_buf: [1024]u8 = undefined,
     err_len: usize = 0,
+    rotator: logrotate.Rotator,
 
     fn fail(d: *Daemon, comptime fmt: []const u8, args: anytype) Failure {
         const msg = std.fmt.bufPrint(&d.err_buf, fmt, args) catch d.err_buf[0..];
@@ -191,6 +193,7 @@ pub const Daemon = struct {
             if (pg > 0) d.page_size = @intCast(pg);
         }
         timefmt.initTimezone();
+        d.loadModuleConf();
     }
 
     fn teardown(d: *Daemon) void {
@@ -463,6 +466,7 @@ pub const Daemon = struct {
             d.next_sample = now + sample_interval_ms;
             d.sampleAndWork();
         }
+        d.rotateLogs();
     }
 
     /// Samples CPU and memory and runs pm2's worker checks:
@@ -1274,6 +1278,11 @@ pub const Daemon = struct {
             try js.write(true);
             return .replied;
         }
+        if (eq(u8, m, "reloadModuleConf")) {
+            d.loadModuleConf();
+            try js.write(d.rotator.enabled);
+            return .replied;
+        }
         if (d.killing) return d.fail("daemon is shutting down", .{});
         if (eq(u8, m, "start")) return d.doStart(req, js);
         if (eq(u8, m, "resurrect")) return d.doResurrect(req, js);
@@ -1465,6 +1474,40 @@ pub const Daemon = struct {
         }
     }
 
+    // ---------------------------------------------------------- log rotation
+
+    /// Applies module_conf.json, where `rtz set` and `rtz install` write.
+    fn loadModuleConf(d: *Daemon) void {
+        var arena: std.heap.ArenaAllocator = .init(d.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const root: ?std.json.Value = if (sys.readFileAlloc(a, d.home.module_conf, 1024 * 1024)) |text|
+            std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch null
+        else |_|
+            null;
+        const was = d.rotator.enabled;
+        d.rotator.configure(root);
+        if (d.rotator.enabled != was) dlog("[pm2-logrotate] {s}", .{if (d.rotator.enabled) "enabled" else "disabled"});
+    }
+
+    /// pm2-logrotate's two jobs: the size check also covers rtz.log (pm2.log
+    /// in pm2), the scheduled rotation only app logs. A file shared by
+    /// several processes (merge_logs, or out and err in one file) is rotated
+    /// once.
+    fn rotateLogs(d: *Daemon) void {
+        const due = d.rotator.due() orelse return;
+        var files: std.ArrayList([:0]const u8) = .empty;
+        defer files.deinit(d.gpa);
+        for (d.procs.items) |p| for ([_]?[:0]const u8{ p.out_path, p.err_path, p.log_path }) |path| {
+            const f = path orelse continue;
+            for (files.items) |seen| {
+                if (std.mem.eql(u8, seen, f)) break;
+            } else files.append(d.gpa, f) catch return;
+        };
+        for (files.items) |f| d.rotator.rotateFile(d.gpa, f, due.cron);
+        if (due.worker) d.rotator.rotateFile(d.gpa, d.home.log_file, false);
+    }
+
     fn save(d: *Daemon) !void {
         var aw: std.Io.Writer.Allocating = .init(d.gpa);
         defer aw.deinit();
@@ -1568,7 +1611,7 @@ test idSuffix {
 /// Runs the daemon in the foreground until it is killed. The client starts it
 /// detached, with stdout and stderr appended to RTZ_HOME/rtz.log.
 pub fn run(gpa: Allocator, home: paths.Home) !void {
-    var d: Daemon = .{ .gpa = gpa, .home = home };
+    var d: Daemon = .{ .gpa = gpa, .home = home, .rotator = .init(gpa) };
     try d.setup();
     dlog("===============================================================================", .{});
     dlog("--- New RTZ Daemon started (pid {d}, home {s})", .{ c.getpid(), home.root });
