@@ -5,8 +5,8 @@ It keeps pm2's user-facing side (commands, options, ecosystem files, log
 layout and `jlist` output) and uses its own daemon protocol and home directory.
 
 Status: the daemon/runner works on Linux and macOS in fork mode, with watch
-mode and log rotation, and on Linux in cluster mode. Startup scripts are not
-done yet.
+mode and log rotation, and on Linux in cluster mode. Startup scripts work with
+systemd and launchd.
 
 ## Build and test
 
@@ -47,8 +47,8 @@ rtz start examples/ecosystem.yml --env production
 Supported commands: `start`, `stop`, `restart`, `reload`, `delete`, `list`
 (`ls`, `l`, `ps`, `status`), `jlist`, `prettylist`, `describe`, `logs`,
 `flush`, `reloadLogs`, `save`, `resurrect`, `reset`, `sendSignal`, `pid`,
-`ping`, `kill`, and the module commands `install`, `uninstall`, `set`, `unset`,
-`get`, `conf`, `config`. Run `rtz help` for the start options.
+`scale`, `startup`, `unstartup`, `ping`, `kill`, and the module commands
+`install`, `uninstall`, `set`, `unset`, `get`, `conf`, `config`. Run `rtz help` for the start options.
 
 Targets work as in pm2: an id, a name, a namespace, `all`, or a config file.
 Ecosystem files can be JSON, YAML (`.yml`/`.yaml`) or `.config.js` (evaluated
@@ -66,6 +66,25 @@ like `300M`, is a string. It covers block mappings and lists, flow `[...]` and
 `{...}`, quoted strings, `|`/`>` block text, and comments. Anchors, aliases,
 tags, multi-line quoted strings and multiple documents are rejected with the
 line number.
+
+## Startup scripts
+
+`rtz startup` installs a boot service that runs `rtz resurrect`, so the apps
+saved with `rtz save` come back after a reboot; `rtz unstartup` removes it.
+As in pm2, the init system is detected (or named: `systemd`, `launchd`), and
+`-u/--user`, `--hp` (the user's home; the service uses its `.rtz`),
+`--service-name` and `--wait-ip` (systemd waits for `network-online.target`)
+are accepted.
+
+- systemd: writes `/etc/systemd/system/rtz-<user>.service` (`Type=forking`,
+  `PIDFile=$RTZ_HOME/rtz.pid`, `Restart=on-failure`) and enables it. Without
+  root it prints the `sudo env PATH=...` command to run, as pm2 does.
+- launchd: writes `~/Library/LaunchAgents/rtz.<user>.plist` and loads it.
+  Unlike pm2, this needs no root, since it is a per-user agent.
+
+pm2's other init systems (upstart, openrc, rc.d, SMF) are not supported yet.
+`rtz resurrect` without a dump reports it and exits 0, as pm2, so the service
+starts cleanly before the first `rtz save`.
 
 ## Cluster mode
 

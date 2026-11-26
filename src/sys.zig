@@ -271,6 +271,21 @@ pub fn captureOutput(a: std.mem.Allocator, args: []const []const u8) ![]u8 {
     return list.items;
 }
 
+/// Runs `/bin/sh -c cmd` with this process's stdio; returns its exit code.
+pub fn runShell(a: std.mem.Allocator, cmd: []const u8) !u8 {
+    const argv = try toArgv(a, &.{ "/bin/sh", "-c", cmd });
+    const pid = c.fork();
+    if (pid < 0) return error.SysCall;
+    if (pid == 0) {
+        _ = c.execve(argv[0].?, argv, @ptrCast(environ));
+        c._exit(127);
+    }
+    var st: c_int = 0;
+    while (c.waitpid(pid, &st, 0) < 0 and errno() == .INTR) {}
+    const s: u32 = @bitCast(st);
+    return if (c.W.IFEXITED(s)) c.W.EXITSTATUS(s) else 128;
+}
+
 pub fn signalFromName(name: []const u8) ?c.SIG {
     const n = if (std.ascii.startsWithIgnoreCase(name, "SIG")) name[3..] else name;
     if (std.fmt.parseInt(u32, n, 10)) |num| {

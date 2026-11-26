@@ -164,12 +164,13 @@ pub const Daemon = struct {
             dlog("another daemon already listens on {s}", .{d.home.sock});
             return error.AlreadyRunning;
         }
+        // Written before listening: systemd reads PIDFile= as soon as the
+        // client that started the daemon exits.
+        var pidbuf: [32]u8 = undefined;
+        try sys.writeFileAtomic(d.gpa, d.home.pid_file, try std.fmt.bufPrint(&pidbuf, "{d}", .{c.getpid()}));
         _ = c.unlink(d.home.sock.ptr);
         d.listen_fd = try sys.listenUnix(d.home.sock);
         app_file_limit = sys.raiseFileLimit();
-
-        var pidbuf: [32]u8 = undefined;
-        try sys.writeFileAtomic(d.gpa, d.home.pid_file, try std.fmt.bufPrint(&pidbuf, "{d}", .{c.getpid()}));
         try sys.writeFileAtomic(d.gpa, d.home.preload, cluster_preload);
 
         var fds: [2]c.fd_t = undefined;

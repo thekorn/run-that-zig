@@ -342,6 +342,14 @@ sleep 1.2
 before=$(ls "$RTZ_HOME"/logs | wc -l); sleep 2; after=$(ls "$RTZ_HOME"/logs | wc -l)
 check "uninstall stops rotating" "$before" echo "$after"
 rtz delete counter >/dev/null
+# --- startup scripts (without root) ------------------------------------------
+if [[ $(id -u) != 0 ]]; then
+  out=$(rtz startup systemd -u alice --hp /home/alice 2>&1); code=$?
+  [[ $code == 1 && "$out" == *"sudo env PATH=\$PATH:$(dirname "$RTZ") $RTZ startup systemd -u alice --hp /home/alice"* ]] \
+    && pass "startup without root prints the sudo command" || fail "startup without root prints the sudo command ($code: $out)"
+fi
+check "unsupported init systems are named" "1" sh -c "\"$RTZ\" startup openrc 2>&1 | grep -c 'openrc is not supported'"
+check "resurrect without a dump still succeeds, as pm2" "0 1" sh -c "out=\$(RTZ_HOME=\"$RTZ_HOME/nodump\" \"$RTZ\" resurrect 2>&1); echo \$? \$(echo \"\$out\" | grep -c 'No processes saved'); RTZ_HOME=\"$RTZ_HOME/nodump\" \"$RTZ\" kill >/dev/null"
 
 # --- daemon survives SIGTERM gracefully ------------------------------------
 dpid=$(cat "$RTZ_HOME/rtz.pid")

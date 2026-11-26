@@ -23,5 +23,6 @@ test {
     _ = @import("yaml.zig");
     _ = @import("logrotate.zig");
     _ = @import("modconf.zig");
+    _ = @import("startup.zig");
     _ = cli;
 }

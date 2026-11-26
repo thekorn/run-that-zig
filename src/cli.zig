@@ -10,6 +10,7 @@ const daemon = @import("daemon.zig");
 const timefmt = @import("timefmt.zig");
 const modconf = @import("modconf.zig");
 const logrotate = @import("logrotate.zig");
+const startup = @import("startup.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -144,6 +145,10 @@ const specs = [_]Spec{
     .{ .long = "instance-var", .key = "instance_var" },
     // Options of rtz itself rather than of an app.
     .{ .long = "env", .key = "@env" },
+    .{ .long = "user", .short = 'u', .key = "@user" },
+    .{ .long = "hp", .key = "@hp" },
+    .{ .long = "service-name", .key = "@service_name" },
+    .{ .long = "wait-ip", .key = "@wait_ip", .kind = .flag },
     .{ .long = "only", .key = "@only" },
     .{ .long = "lines", .key = "@lines" },
     .{ .long = "force", .short = 'f', .key = "@force", .kind = .flag },
@@ -452,6 +457,8 @@ const usage =
     \\  reset <target>                     reset restart counters
     \\  sendSignal <signal> <target>       send a signal to processes
     \\  pid [name]                         print pids
+    \\  startup [systemd|launchd]          run `rtz resurrect` at boot
+    \\  unstartup [systemd|launchd]        remove the boot script
     \\  ping                               ping the daemon, starting it if needed
     \\  kill                               stop all processes and the daemon
     \\  install|uninstall pm2-logrotate    turn the built-in log rotation on or off
@@ -468,6 +475,8 @@ const usage =
     \\  --watch[=paths], --ignore-watch <patterns>, --watch-delay <secs|Nms>
     \\  -i/--instances <N|max|-N>, --wait-ready, --listen-timeout, --instance-var
     \\  (Node/Bun scripts with instances run in cluster mode; `reload` is rolling)
+    \\
+    \\Startup options: -u/--user <name>, --hp <home>, --service-name <name>, --wait-ip
     \\  (`stop --watch` stops watching; `restart --watch` starts it)
     \\
     \\Files live in $RTZ_HOME (default ~/.rtz).
@@ -544,10 +553,18 @@ pub fn run(a: Allocator, argv: []const []const u8, env: *const std.process.Envir
     }
     if (eq(u8, cmd, "resurrect")) {
         var cl = try x.client();
+        // As pm2, a missing dump is reported but is not a failure, so a boot
+        // service before the first `rtz save` still starts the daemon.
+        if (!sys.exists(try sys.dupeZ(a, home.dump))) {
+            sys.writeAll(2, "[RTZ][ERROR] No processes saved; DUMP file doesn't exist\n");
+            return printList(a, &out, try cl.call("list", .{}), env);
+        }
         msg("Resurrecting", .{});
         _ = try cl.call("resurrect", .{});
         return printList(a, &out, try cl.call("list", .{}), env);
     }
+    if (eq(u8, cmd, "startup")) return cmdStartup(x, true);
+    if (eq(u8, cmd, "unstartup")) return cmdStartup(x, false);
     if (eq(u8, cmd, "scale")) {
         if (pos.len < 2) return printErr("usage: rtz scale <app_name> <number|+number|-number>", .{});
         var cl = try x.client();
@@ -669,6 +686,87 @@ fn cmdModuleConf(x: Ctx, cmd: []const u8) !void {
 fn notifyDaemon(x: Ctx) void {
     var cl = (connect(x.a, x.home, false) catch return) orelse return;
     _ = cl.call("reloadModuleConf", .{}) catch {};
+}
+
+/// pm2's startup / uninstallStartup for systemd and launchd.
+fn cmdStartup(x: Ctx, install: bool) !void {
+    const a = x.a;
+    const verb = if (install) "startup" else "unstartup";
+    const path_env = x.env.get("PATH");
+    const detected = try startup.detect(a, path_env);
+    if (detected) |p| msg("Init System found: {s}", .{@tagName(p)}) else sys.writeAll(2, "[RTZ][ERROR] Init system not found\n");
+    const pos = x.p.positional.items;
+    const platform: startup.Platform = if (pos.len > 0) blk: {
+        if (std.meta.stringToEnum(startup.Platform, pos[0])) |p| break :blk p;
+        for (startup.unsupported) |u| if (std.mem.eql(u8, u, pos[0]))
+            return printErr("Init system {s} is not supported by rtz yet; use systemd or launchd", .{pos[0]});
+        return printErr("Unknown platform / init system name {s}", .{pos[0]});
+    } else detected orelse return printErr("Init system not found", .{});
+    if (detected != null and detected.? != platform) {
+        msg("-----------------------------------------------------------", .{});
+        msg(" RTZ detected {s} but you precised {s}", .{ @tagName(detected.?), @tagName(platform) });
+        msg(" Please verify that your choice is indeed your init system", .{});
+        msg(" If you arent sure, just run : rtz {s}", .{verb});
+        msg("-----------------------------------------------------------", .{});
+    }
+
+    var exe_buf: [4096]u8 = undefined;
+    const exe = try sys.selfExe(&exe_buf);
+    const user = x.p.str("@user") orelse x.env.get("USER") orelse x.env.get("LOGNAME") orelse return printErr("cannot tell the user; pass -u <user>", .{});
+    const user_home = x.env.get("HOME") orelse "/";
+    const exe_dir = std.fs.path.dirname(exe) orelse "/";
+
+    // systemd units live in /etc: print the command to rerun with sudo, as pm2.
+    if (platform == .systemd and c.getuid() != 0) {
+        msg("To {s} the Startup Script, copy/paste the following command:", .{if (install) "setup" else "unsetup"});
+        try x.out.w().print("sudo env PATH=$PATH:{s} {s} {s} {s} -u {s} --hp {s}{s}{s}\n", .{
+            exe_dir,                                                          exe,                                verb, @tagName(platform), user, x.p.str("@hp") orelse user_home,
+            if (x.p.str("@service_name") != null) " --service-name " else "", x.p.str("@service_name") orelse "",
+        });
+        x.out.flush();
+        return printErr("You have to run this with elevated rights", .{});
+    }
+
+    const o: startup.Options = .{
+        .user = user,
+        // --hp names the user's home; the service uses its .rtz, as pm2's .pm2.
+        .home = if (x.p.str("@hp")) |hp| try std.fs.path.resolve(a, &.{ x.cwd, hp, ".rtz" }) else x.home.root,
+        .rtz = exe,
+        .path_env = if (path_env) |p| (if (std.mem.indexOf(u8, p, exe_dir) != null) p else try std.fmt.allocPrint(a, "{s}:{s}", .{ p, exe_dir })) else exe_dir,
+        .service_name = x.p.str("@service_name") orelse try startup.defaultServiceName(a, platform, user),
+        .wait_ip = x.p.has("@wait_ip"),
+    };
+    const dest = try startup.destination(a, platform, o, x.p.str("@hp") orelse user_home);
+    const cmds = try startup.commands(a, platform, install, o, dest);
+
+    if (install) {
+        const template = try startup.render(a, platform, o);
+        try x.out.w().print("Platform {s}\nTemplate\n{s}\nTarget path\n{s}\nCommand list\n", .{ @tagName(platform), template, dest });
+        for (cmds) |cmd| try x.out.w().print("  {s}\n", .{cmd});
+        x.out.flush();
+        msg("Writing init configuration in {s}", .{dest});
+        if (std.fs.path.dirname(dest)) |dir| sys.mkdirP(a, dir) catch {};
+        sys.writeFileAtomic(a, dest, template) catch return printErr("Failure when trying to write startup script {s}", .{dest});
+        msg("Making script booting at startup...", .{});
+    }
+    for (cmds) |cmd| {
+        msg("[-] Executing: {s}...", .{cmd});
+        const code = try sys.runShell(a, cmd);
+        if (code != 0) {
+            if (install) return printErr("{s} failed with exit code {d}, see error above.", .{ cmd, code });
+            sys.writeAll(2, "[RTZ][WARN] command failed, continuing\n");
+            continue;
+        }
+        msg("[v] Command successfully executed.", .{});
+    }
+    if (install) {
+        msg("+---------------------------------------+", .{});
+        msg("Freeze a process list on reboot via:", .{});
+        try x.out.w().writeAll("$ rtz save\n\n");
+        x.out.flush();
+        msg("Remove init script via:", .{});
+        try x.out.w().print("$ rtz unstartup {s}\n", .{@tagName(platform)});
+    } else msg("Init file disabled.", .{});
 }
 
 fn isNumber(s: []const u8) bool {
