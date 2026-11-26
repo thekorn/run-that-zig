@@ -457,8 +457,8 @@ const usage =
     \\  reset <target>                     reset restart counters
     \\  sendSignal <signal> <target>       send a signal to processes
     \\  pid [name]                         print pids
-    \\  startup [systemd|launchd]          run `rtz resurrect` at boot
-    \\  unstartup [systemd|launchd]        remove the boot script
+    \\  startup [systemd|openrc|launchd]   run `rtz resurrect` at boot
+    \\  unstartup [systemd|openrc|launchd] remove the boot script
     \\  ping                               ping the daemon, starting it if needed
     \\  kill                               stop all processes and the daemon
     \\  install|uninstall pm2-logrotate    turn the built-in log rotation on or off
@@ -688,7 +688,7 @@ fn notifyDaemon(x: Ctx) void {
     _ = cl.call("reloadModuleConf", .{}) catch {};
 }
 
-/// pm2's startup / uninstallStartup for systemd and launchd.
+/// pm2's startup / uninstallStartup for systemd, openrc and launchd.
 fn cmdStartup(x: Ctx, install: bool) !void {
     const a = x.a;
     const verb = if (install) "startup" else "unstartup";
@@ -699,7 +699,7 @@ fn cmdStartup(x: Ctx, install: bool) !void {
     const platform: startup.Platform = if (pos.len > 0) blk: {
         if (std.meta.stringToEnum(startup.Platform, pos[0])) |p| break :blk p;
         for (startup.unsupported) |u| if (std.mem.eql(u8, u, pos[0]))
-            return printErr("Init system {s} is not supported by rtz yet; use systemd or launchd", .{pos[0]});
+            return printErr("Init system {s} is not supported by rtz yet; use systemd, openrc or launchd", .{pos[0]});
         return printErr("Unknown platform / init system name {s}", .{pos[0]});
     } else detected orelse return printErr("Init system not found", .{});
     if (detected != null and detected.? != platform) {
@@ -716,8 +716,9 @@ fn cmdStartup(x: Ctx, install: bool) !void {
     const user_home = x.env.get("HOME") orelse "/";
     const exe_dir = std.fs.path.dirname(exe) orelse "/";
 
-    // systemd units live in /etc: print the command to rerun with sudo, as pm2.
-    if (platform == .systemd and c.getuid() != 0) {
+    // systemd and openrc scripts live in /etc: print the command to rerun
+    // with sudo, as pm2.
+    if (platform != .launchd and c.getuid() != 0) {
         msg("To {s} the Startup Script, copy/paste the following command:", .{if (install) "setup" else "unsetup"});
         try x.out.w().print("sudo env PATH=$PATH:{s} {s} {s} {s} -u {s} --hp {s}{s}{s}\n", .{
             exe_dir,                                                          exe,                                verb, @tagName(platform), user, x.p.str("@hp") orelse user_home,
