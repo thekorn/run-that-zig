@@ -1,5 +1,7 @@
 # run-that-zig
 
+![rtz demo: ecosystem start, cluster scale and zero-downtime reload, autorestart, logs, watch mode, monit, save and resurrect](docs/rtz-demo.gif)
+
 `rtz` is a reimplementation of [pm2](https://pm2.keymetrics.io/) in Zig 0.17.
 It keeps pm2's user-facing side (commands, options, ecosystem files, log
 layout and `jlist` output) and uses its own daemon protocol and home directory.
