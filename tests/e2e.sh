@@ -366,6 +366,18 @@ sleep 0.7
 kill $logs_pid 2>/dev/null; wait $logs_pid 2>/dev/null
 grep -q "hello from eco-a with prod" stream.txt && pass "logs streams new output" || fail "logs streams new output ($(cat stream.txt))"
 grep -q "to stderr" stream.txt && pass "logs streams stderr too" || fail "logs streams stderr too"
+rtz logs eco-a --json > json.txt 2>&1 &
+json_pid=$!
+rtz logs eco-a --format --out > format.txt 2>&1 &
+format_pid=$!
+sleep 0.5
+rtz restart eco-a >/dev/null
+sleep 0.7
+kill $json_pid $format_pid 2>/dev/null; wait $json_pid $format_pid 2>/dev/null
+check "logs --json prints pm2's log objects" "out eco-a true" sh -c "jq -r 'select(.message? and (.message | test(\"hello from eco-a\"))) | \"\\(.type) \\(.app_name) \\(.timestamp | test(\"Z$\"))\"' json.txt | head -1"
+check "logs --json reports process events" "1" sh -c "jq -r 'select(.type==\"process_event\" and .status==\"online\" and .app_name==\"eco-a\") | .status' json.txt | wc -l | tr -d ' '"
+check "logs --format prints key=value lines" "1" sh -c "grep -cE '^timestamp=[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9:]{8}[+-][0-9]{4} app=eco-a id=[0-9]+ type=out message=hello from eco-a' format.txt"
+check "logs --format --out leaves out stderr" "0" sh -c "grep -c 'type=error' format.txt"
 rtz flush eco-a >/dev/null
 check "flush empties the log files" "0" sh -c "cat \"$RTZ_HOME/logs/eco-a-out.log\" \"$RTZ_HOME/logs/eco-a-error.log\" | wc -c"
 

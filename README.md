@@ -76,6 +76,13 @@ like `300M`, is a string. It covers block mappings and lists, flow `[...]` and
 tags, multi-line quoted strings and multiple documents are rejected with the
 line number.
 
+`rtz logs --json` and `rtz logs --format` stream new output only, as in pm2:
+`--json` prints one object per output chunk (`message`, `timestamp` in UTC,
+`type`, `process_id`, `app_name`) plus a `process_event` object for every
+status change, and `--format` prints
+`timestamp=YYYY-MM-DD-HH:mm:ssZZ app=<name> id=<id> type=out|error message=<line>`.
+`--nostream` takes precedence over both.
+
 As in pm2's fork mode, an app's stdin is a pipe the daemon keeps open, so an
 app reading stdin waits for input instead of seeing end of file.
 `rtz send <pm_id> <line>` writes a line to it, and `rtz attach <pm_id>

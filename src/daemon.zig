@@ -1183,6 +1183,9 @@ pub const Daemon = struct {
         var js: Stringify = .{ .writer = &aw.writer };
         js.beginObject() catch return;
         ev.write(&js) catch return;
+        // Wall-clock milliseconds, as pm2's packet.at.
+        js.objectField("at") catch return;
+        js.write(sys.realtimeMs()) catch return;
         js.endObject() catch return;
         aw.writer.writeByte('\n') catch return;
         for (d.conns.items) |conn| {

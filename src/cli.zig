@@ -157,6 +157,8 @@ const specs = [_]Spec{
     .{ .long = "update-env", .key = "@update_env", .kind = .flag },
     .{ .long = "raw", .key = "@raw", .kind = .flag },
     .{ .long = "nostream", .key = "@nostream", .kind = .flag },
+    .{ .long = "json", .key = "@json", .kind = .flag },
+    .{ .long = "format", .key = "@format", .kind = .flag },
     .{ .long = "out", .key = "@out", .kind = .flag },
     .{ .long = "err", .key = "@err", .kind = .flag },
     .{ .long = "silent", .short = 's', .key = "@silent", .kind = .flag },
@@ -452,7 +454,7 @@ const usage =
     \\  list|ls|l|ps|status                list processes
     \\  jlist|prettylist                   list processes as JSON
     \\  describe|desc|show|info <target>   show one process
-    \\  logs [target] [--lines N] [--raw] [--nostream] [--out|--err]
+    \\  logs [target] [--lines N] [--raw] [--nostream] [--out|--err] [--json|--format]
     \\  flush [target]                     empty log files
     \\  reloadLogs                         reopen log files
     \\  save|dump                          save the process list
@@ -1107,6 +1109,9 @@ fn cmdLogs(x: Ctx) !void {
     const raw = x.p.has("@raw");
     const want_out = !x.p.has("@err");
     const want_err = !x.p.has("@out");
+    // As pm2: --nostream wins, and --json/--format only stream new output.
+    if (!x.p.has("@nostream") and (x.p.has("@json") or x.p.has("@format")))
+        return streamStructured(x, target, x.p.has("@json"), want_out, want_err);
     var cl = try x.client();
     const procs = if (std.mem.eql(u8, target, "all")) try cl.call("list", .{}) else try cl.call("describe", .{ .target = target });
 
@@ -1146,6 +1151,72 @@ fn cmdLogs(x: Ctx) !void {
         if (data.len > 0 and data[data.len - 1] == '\n') data = data[0 .. data.len - 1];
         var it = std.mem.splitScalar(u8, data, '\n');
         while (it.next()) |line| try writeLogLine(x.out.w(), raw, id, fstr(ev, "name"), @max(name_w, fstr(ev, "name").len), line);
+        x.out.flush();
+    }
+}
+
+/// pm2's Log.jsonStream and Log.formatStream. Apps match by name or pm_id
+/// when each event arrives, so apps started later are included.
+fn streamStructured(x: Ctx, target: []const u8, json: bool, want_out: bool, want_err: bool) !void {
+    var cl = try x.client();
+    _ = try cl.call("subscribe", .{});
+    const w = x.out.w();
+    const eq = std.mem.eql;
+    var tb: [64]u8 = undefined;
+    while (try cl.readMessage()) |ev| {
+        const at = if (field(ev, "at") == .integer) fint(ev, "at") else sys.realtimeMs();
+        const name = fstr(ev, "name");
+        const kind = fstr(ev, "event");
+        if (json and eq(u8, kind, "process")) {
+            // Status changes of every app, as pm2 prints them unfiltered.
+            var js: std.json.Stringify = .{ .writer = w };
+            try js.beginObject();
+            try js.objectField("timestamp");
+            try js.write(timefmt.isoUtc(&tb, at));
+            try js.objectField("type");
+            try js.write("process_event");
+            try js.objectField("status");
+            try js.write(fstr(ev, "type"));
+            try js.objectField("app_name");
+            try js.write(name);
+            try js.endObject();
+            try w.writeByte('\n');
+            x.out.flush();
+            continue;
+        }
+        if (!eq(u8, kind, "log")) continue;
+        const id = fint(ev, "pm_id");
+        if (!eq(u8, target, "all") and !eq(u8, target, name) and (std.fmt.parseInt(i64, target, 10) catch -1) != id) continue;
+        const is_err = eq(u8, fstr(ev, "stream"), "err");
+        const data = fstr(ev, "data");
+        if (json) {
+            // One object per chunk with its line breaks removed, as pm2 does.
+            var message: std.ArrayList(u8) = .empty;
+            for (data) |ch| if (ch != '\n' and ch != '\r') try message.append(x.a, ch);
+            var js: std.json.Stringify = .{ .writer = w };
+            try js.beginObject();
+            try js.objectField("message");
+            try js.write(message.items);
+            try js.objectField("timestamp");
+            try js.write(timefmt.isoUtc(&tb, at));
+            try js.objectField("type");
+            try js.write(if (is_err) "err" else "out");
+            try js.objectField("process_id");
+            try js.write(id);
+            try js.objectField("app_name");
+            try js.write(name);
+            try js.endObject();
+            try w.writeByte('\n');
+        } else {
+            if ((is_err and !want_err) or (!is_err and !want_out)) continue;
+            var it = std.mem.splitScalar(u8, data, '\n');
+            while (it.next()) |line| {
+                if (line.len == 0) continue;
+                try w.writeAll("timestamp=");
+                try timefmt.format(w, "YYYY-MM-DD-HH:mm:ssZZ", timefmt.localParts(at));
+                try w.print(" app={s} id={d} type={s} message={s}\n", .{ name, id, if (is_err) "error" else "out", line });
+            }
+        }
         x.out.flush();
     }
 }
