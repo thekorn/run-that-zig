@@ -35,6 +35,19 @@ pub fn close(fd: fd_t) void {
     if (fd >= 0) _ = c.close(fd);
 }
 
+/// Whether the CLI prints colors; set once at startup from NO_COLOR,
+/// FORCE_COLOR and whether stdout is a terminal, as ansis (pm2's chalk) does.
+pub var color = false;
+
+/// pm2's message prefixes (PREFIX_MSG, PREFIX_MSG_ERR, PREFIX_MSG_WARNING).
+pub fn tag(kind: enum { msg, err, warn }) []const u8 {
+    return switch (kind) {
+        .msg => if (color) "\x1b[32m[RTZ] \x1b[39m" else "[RTZ] ",
+        .err => if (color) "\x1b[31m[RTZ][ERROR] \x1b[39m" else "[RTZ][ERROR] ",
+        .warn => if (color) "\x1b[33m[RTZ][WARN] \x1b[39m" else "[RTZ][WARN] ",
+    };
+}
+
 /// Writes all bytes to a blocking descriptor, retrying on EINTR.
 pub fn writeAll(fd: fd_t, bytes: []const u8) void {
     var rest = bytes;

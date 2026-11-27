@@ -20,7 +20,7 @@ pub const Failed = error{Reported};
 
 fn printErr(comptime fmt: []const u8, args: anytype) Failed {
     var buf: [2048]u8 = undefined;
-    sys.writeAll(2, std.fmt.bufPrint(&buf, "[RTZ][ERROR] " ++ fmt ++ "\n", args) catch "[RTZ][ERROR]\n");
+    sys.writeAll(2, std.fmt.bufPrint(&buf, "{s}" ++ fmt ++ "\n", .{sys.tag(.err)} ++ args) catch "[RTZ][ERROR]\n");
     return error.Reported;
 }
 
@@ -271,7 +271,7 @@ const Out = struct {
 
 fn msg(comptime fmt: []const u8, args: anytype) void {
     var buf: [2048]u8 = undefined;
-    sys.writeAll(1, std.fmt.bufPrint(&buf, "[RTZ] " ++ fmt ++ "\n", args) catch return);
+    sys.writeAll(1, std.fmt.bufPrint(&buf, "{s}" ++ fmt ++ "\n", .{sys.tag(.msg)} ++ args) catch return);
 }
 
 fn field(v: Value, key: []const u8) Value {
@@ -323,6 +323,7 @@ const Style = struct {
     const bold_red: Style = .{ .open = "\x1b[1m\x1b[31m", .close = "\x1b[39m\x1b[22m" };
     const bold_blue: Style = .{ .open = "\x1b[1m\x1b[34m", .close = "\x1b[39m\x1b[22m" };
     const inverse_bold: Style = .{ .open = "\x1b[7m\x1b[1m", .close = "\x1b[22m\x1b[27m" };
+    const bold_inverse: Style = .{ .open = "\x1b[1m\x1b[7m", .close = "\x1b[27m\x1b[22m" };
 
     /// `s` wrapped in the style when colors are on.
     fn paint(st: Style, a: Allocator, on: bool, s: []const u8) ![]const u8 {
@@ -360,8 +361,9 @@ fn table(w: *std.Io.Writer, header: []const []const u8, rows: []const []const []
         }
     }.f;
     const line = struct {
-        fn f(wr: *std.Io.Writer, st: Style, cell_st: Style, wd: []const usize, cells: []const []const u8) !void {
+        fn f(wr: *std.Io.Writer, st: Style, first_st: Style, rest_st: Style, wd: []const usize, cells: []const []const u8) !void {
             for (cells, 0..) |cell, i| {
+                const cell_st = if (i == 0) first_st else rest_st;
                 try wr.print("{s}│{s} {s}{s}{s}", .{ st.open, st.close, cell_st.open, cell, cell_st.close });
                 for (0..wd[i] - displayWidth(cell) + 1) |_| try wr.writeByte(' ');
             }
@@ -371,10 +373,13 @@ fn table(w: *std.Io.Writer, header: []const []const u8, rows: []const []const []
     const plain: Style = .{ .open = "", .close = "" };
     try rule(w, g, widths[0..ncols], "┌", "┬", "┐");
     if (header.len > 0) {
-        try line(w, g, if (color) .bold_cyan else plain, widths[0..ncols], header);
+        const head: Style = if (color) .bold_cyan else plain;
+        try line(w, g, head, head, widths[0..ncols], header);
         try rule(w, g, widths[0..ncols], "├", "┼", "┤");
     }
-    for (rows) |row| try line(w, g, plain, widths[0..ncols], row);
+    // Key/value tables style their keys as headers, as cli-table does.
+    const key: Style = if (color and header.len == 0) .bold_cyan else plain;
+    for (rows) |row| try line(w, g, key, plain, widths[0..ncols], row);
     try rule(w, g, widths[0..ncols], "└", "┴", "┘");
 }
 
@@ -409,7 +414,7 @@ fn printList(a: Allocator, out: *Out, list: Value, env: *const std.process.Envir
     }
     const now = sys.realtimeMs();
     const user = env.get("USER") orelse "N/A";
-    const color = useColor(env);
+    const color = sys.color;
     var rows: std.ArrayList([]const []const u8) = .empty;
     for (items) |p| {
         const e = field(p, "pm2_env");
@@ -445,7 +450,9 @@ fn printDescribe(a: Allocator, out: *Out, list: Value) !void {
     const now = sys.realtimeMs();
     for (list.array.items) |p| {
         const e = field(p, "pm2_env");
-        try out.w().print(" Describing process with id {d} - name {s} \n", .{ fint(p, "pm_id"), fstr(p, "name") });
+        const color = sys.color;
+        const title = try a.print(" Describing process with id {d} - name {s} ", .{ fint(p, "pm_id"), fstr(p, "name") });
+        try out.w().print("{s}\n", .{try Style.bold_inverse.paint(a, color, title)});
         const args = field(e, "args");
         var args_text: []const u8 = "N/A";
         if (args == .array and args.array.items.len > 0) args_text = try std.json.Stringify.valueAlloc(a, args, .{});
@@ -454,11 +461,19 @@ fn printDescribe(a: Allocator, out: *Out, list: Value) !void {
         if (nargs == .array and nargs.array.items.len > 0) nargs_text = try std.json.Stringify.valueAlloc(a, nargs, .{});
         var tb: [64]u8 = undefined;
         const online = std.mem.eql(u8, fstr(e, "status"), "online");
-        const rows = [_][]const []const u8{
-            &.{ "status", fstr(e, "status") },
+        const watching = field(e, "watching") == .bool and field(e, "watching").bool;
+        var rows: std.ArrayList([]const []const u8) = .empty;
+        try rows.appendSlice(a, &.{
+            &.{ "status", try statusStyle(fstr(e, "status")).paint(a, color, fstr(e, "status")) },
             &.{ "name", fstr(p, "name") },
             &.{ "namespace", fstr(e, "namespace") },
-            &.{ "restarts", try std.fmt.allocPrint(a, "{d}", .{fint(e, "restart_time")}) },
+            &.{ "restarts", try a.print("{d}", .{fint(e, "restart_time")}) },
+        });
+        // As pm2, these rows appear only for apps that set them.
+        if (fint(e, "max_memory_restart") > 0) try rows.append(a, &.{ "max memory restart", try a.print("{d}", .{fint(e, "max_memory_restart")}) });
+        const cron = fstr(e, "cron_restart");
+        if (cron.len > 0) try rows.append(a, &.{ "cron restart", cron });
+        try rows.appendSlice(a, &.{
             &.{ "uptime", if (online) try since(a, now - fint(e, "pm_uptime")) else "0" },
             &.{ "pid", try std.fmt.allocPrint(a, "{d}", .{fint(p, "pid")}) },
             &.{ "script path", fstr(e, "pm_exec_path") },
@@ -471,11 +486,11 @@ fn printDescribe(a: Allocator, out: *Out, list: Value) !void {
             &.{ "script id", try std.fmt.allocPrint(a, "{d}", .{fint(p, "pm_id")}) },
             &.{ "exec cwd", fstr(e, "pm_cwd") },
             &.{ "exec mode", fstr(e, "exec_mode") },
-            &.{ "watch & reload", if (field(e, "watching") == .bool and field(e, "watching").bool) "✔" else "✘" },
+            &.{ "watch & reload", if (watching) try Style.bold_green.paint(a, color, "✔") else "✘" },
             &.{ "unstable restarts", try std.fmt.allocPrint(a, "{d}", .{fint(e, "unstable_restarts")}) },
             &.{ "created at", if (fint(e, "created_at") > 0) try a.dupe(u8, timefmt.isoUtc(&tb, fint(e, "created_at"))) else "N/A" },
-        };
-        try table(out.w(), &.{}, &rows, false);
+        });
+        try table(out.w(), &.{}, rows.items, color);
     }
 }
 
@@ -558,6 +573,7 @@ pub fn run(a: Allocator, argv: []const []const u8, env: *const std.process.Envir
         sys.writeAll(1, usage);
         return;
     }
+    sys.color = useColor(env);
     const home = try paths.Home.init(a, env);
     const cmd = argv[0];
     if (std.mem.eql(u8, cmd, "-v") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
@@ -626,7 +642,8 @@ pub fn run(a: Allocator, argv: []const []const u8, env: *const std.process.Envir
         // As pm2, a missing dump is reported but is not a failure, so a boot
         // service before the first `rtz save` still starts the daemon.
         if (!sys.exists(try sys.dupeZ(a, home.dump))) {
-            sys.writeAll(2, "[RTZ][ERROR] No processes saved; DUMP file doesn't exist\n");
+            sys.writeAll(2, sys.tag(.err));
+            sys.writeAll(2, "No processes saved; DUMP file doesn't exist\n");
             return printList(a, &out, try cl.call("list", .{}), env);
         }
         msg("Resurrecting", .{});
@@ -897,7 +914,10 @@ fn cmdStartup(x: Ctx, install: bool) !void {
     const verb = if (install) "startup" else "unstartup";
     const path_env = x.env.get("PATH");
     const detected = try startup.detect(a, path_env);
-    if (detected) |p| msg("Init System found: {s}", .{@tagName(p)}) else sys.writeAll(2, "[RTZ][ERROR] Init system not found\n");
+    if (detected) |p| msg("Init System found: {s}", .{@tagName(p)}) else {
+        sys.writeAll(2, sys.tag(.err));
+        sys.writeAll(2, "Init system not found\n");
+    }
     const pos = x.p.positional.items;
     const platform: startup.Platform = if (pos.len > 0) blk: {
         if (std.meta.stringToEnum(startup.Platform, pos[0])) |p| break :blk p;
@@ -958,7 +978,8 @@ fn cmdStartup(x: Ctx, install: bool) !void {
         const code = try sys.runShell(a, cmd);
         if (code != 0) {
             if (install) return printErr("{s} failed with exit code {d}, see error above.", .{ cmd, code });
-            sys.writeAll(2, "[RTZ][WARN] command failed, continuing\n");
+            sys.writeAll(2, sys.tag(.warn));
+            sys.writeAll(2, "command failed, continuing\n");
             continue;
         }
         msg("[v] Command successfully executed.", .{});
@@ -1172,7 +1193,7 @@ fn cmdLogs(x: Ctx) !void {
         .bool => |b| if (b) "YYYY-MM-DD-HH:mm:ss" else null,
         else => null,
     } else null;
-    const hl: Highlight = .{ .text = x.p.str("@highlight"), .color = useColor(x.env) };
+    const hl: Highlight = .{ .text = x.p.str("@highlight"), .color = sys.color };
     // As pm2: --nostream wins, and --json/--format only stream new output.
     if (!x.p.has("@nostream") and (x.p.has("@json") or x.p.has("@format")))
         return streamStructured(x, target, x.p.has("@json"), want_out, want_err, hl);

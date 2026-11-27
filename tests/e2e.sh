@@ -397,6 +397,8 @@ check "ls colors an online status green bold" "yes" sh -c "env -u NO_COLOR FORCE
 check "colors do not change the table layout" "$("$RTZ" ls | head -3)" sh -c "env -u NO_COLOR FORCE_COLOR=1 \"$RTZ\" ls | sed 's/\\x1b\\[[0-9;]*m//g' | head -3"
 rtz restart eco-a >/dev/null
 for _ in $(seq 30); do [[ -s "$RTZ_HOME/logs/eco-a-out.log" ]] && break; sleep 0.1; done
+check "error prefixes are red" "yes" sh -c "env -u NO_COLOR FORCE_COLOR=1 \"$RTZ\" env 999 2>&1 | grep -q \"^\$(printf '\\033')\\[31m\\[RTZ\\]\\[ERROR\\] \$(printf '\\033')\\[39mModules with id 999\" && echo yes"
+check "describe styles its keys like pm2" "yes" sh -c "env -u NO_COLOR FORCE_COLOR=1 \"$RTZ\" describe eco-a | grep -q \"\$(printf '\\033')\\[1m\$(printf '\\033')\\[36mexec cwd\" && echo yes"
 check "logs prefixes stdout green" "yes" sh -c "env -u NO_COLOR FORCE_COLOR=1 \"$RTZ\" logs eco-a --nostream --lines 1 --out | grep -q \"\$(printf '\\033')\\[32m[0-9]*|eco-a\" && echo yes"
 
 # --- log rotation (built-in pm2-logrotate) ---------------------------------

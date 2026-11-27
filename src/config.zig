@@ -352,7 +352,7 @@ fn resolveList(a: Allocator, cwd: []const u8, items: []const []const u8, ctx: Co
 
 pub fn warn(comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
-    sys.writeAll(2, std.fmt.bufPrint(&buf, "[RTZ][WARN] " ++ fmt ++ "\n", args) catch return);
+    sys.writeAll(2, std.fmt.bufPrint(&buf, "{s}" ++ fmt ++ "\n", .{sys.tag(.warn)} ++ args) catch return);
 }
 
 /// pm2's isConfigFile.
