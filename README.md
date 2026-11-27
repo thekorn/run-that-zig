@@ -10,6 +10,19 @@ Status: the daemon/runner works on Linux and macOS in fork mode, with watch
 mode and log rotation, and on Linux in cluster mode. Startup scripts work with
 systemd, openrc and launchd.
 
+## Run with Nix
+
+```sh
+nix run github:thekorn/run-that-zig -- start app.js   # run rtz without installing it
+nix profile add github:thekorn/run-that-zig           # install rtz
+nix build                                             # in a checkout: ./result/bin/rtz
+```
+
+The flake builds rtz for Linux (x86_64, aarch64) and aarch64-darwin. It only
+packages rtz; the development environment is devenv (below). flake.lock and
+devenv.lock pin the same nixpkgs, so both use the same Zig. When the
+dependencies in build.zig.zon change, update the hash in nix/rtz.nix.
+
 ## Build and test
 
 ```sh
