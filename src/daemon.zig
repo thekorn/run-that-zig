@@ -56,6 +56,8 @@ const Proc = struct {
     out_fd: c.fd_t = -1,
     err_fd: c.fd_t = -1,
     log_fd: c.fd_t = -1,
+    /// Write end of a fork-mode app's stdin pipe, for `send` and `attach`.
+    stdin_fd: c.fd_t = -1,
     cpu: f64 = 0,
     memory: u64 = 0,
     last_cpu_ns: u64 = 0,
@@ -372,6 +374,8 @@ pub const Daemon = struct {
         }
         p.pid = 0;
         p.kill_deadline = null;
+        sys.close(p.stdin_fd);
+        p.stdin_fd = -1;
         _ = c.unlink(p.pid_path.ptr);
 
         const exit_code: i32 = code orelse 0;
@@ -747,11 +751,15 @@ pub const Daemon = struct {
         try sys.pipe(&exec_pipe, false);
         var msg_pipe: [2]c.fd_t = .{ -1, -1 };
         if (cluster) try sys.pipe(&msg_pipe, false);
+        // As pm2's fork mode, stdin is a pipe the daemon keeps open; cluster
+        // instances, which pm2 cannot send lines to, get /dev/null.
+        var in_pipe: [2]c.fd_t = .{ -1, -1 };
+        if (!cluster) try sys.pipe(&in_pipe, false);
         const devnull = c.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true });
 
         const pid = c.fork();
         if (pid < 0) {
-            for ([_]c.fd_t{ out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1], exec_pipe[0], exec_pipe[1], msg_pipe[0], msg_pipe[1], devnull }) |fd| sys.close(fd);
+            for ([_]c.fd_t{ out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1], exec_pipe[0], exec_pipe[1], msg_pipe[0], msg_pipe[1], in_pipe[0], in_pipe[1], devnull }) |fd| sys.close(fd);
             return error.SysCall;
         }
         if (pid == 0) {
@@ -761,7 +769,7 @@ pub const Daemon = struct {
             if (app_file_limit) |*l| _ = c.setrlimit(.NOFILE, l);
             var dfl: c.Sigaction = .{ .handler = .{ .handler = c.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
             for ([_]c.SIG{ .CHLD, .TERM, .INT, .HUP, .USR2, .PIPE }) |s| _ = c.sigaction(s, &dfl, null);
-            _ = c.dup2(devnull, 0);
+            _ = c.dup2(if (in_pipe[0] >= 0) in_pipe[0] else devnull, 0);
             _ = c.dup2(out_pipe[1], 1);
             _ = c.dup2(err_pipe[1], 2);
             // Move both above the target numbers first so neither dup2
@@ -780,6 +788,7 @@ pub const Daemon = struct {
         sys.close(err_pipe[1]);
         sys.close(exec_pipe[1]);
         sys.close(msg_pipe[1]);
+        sys.close(in_pipe[0]);
         sys.close(devnull);
         var child_errno: i32 = 0;
         const got = c.read(exec_pipe[0], @ptrCast(&child_errno), @sizeOf(i32));
@@ -788,6 +797,7 @@ pub const Daemon = struct {
             sys.close(out_pipe[0]);
             sys.close(err_pipe[0]);
             sys.close(msg_pipe[0]);
+            sys.close(in_pipe[1]);
             _ = c.waitpid(pid, null, 0);
             const ename = @tagName(@as(c.E, @fromBackingInt(@intCast(child_errno))));
             return d.fail("spawn {s} in {s} failed: {s}", .{ std.mem.span(argv_z[0].?), p.cfg.pm_cwd, ename });
@@ -803,6 +813,9 @@ pub const Daemon = struct {
         }
 
         p.pid = pid;
+        sys.close(p.stdin_fd);
+        p.stdin_fd = in_pipe[1];
+        if (p.stdin_fd >= 0) sys.setNonBlocking(p.stdin_fd);
         p.status = .online;
         p.pm_uptime = sys.realtimeMs();
         if (p.created_at == 0) p.created_at = p.pm_uptime;
@@ -1331,6 +1344,32 @@ pub const Daemon = struct {
         }
         if (eq(u8, m, "list")) {
             try d.writeProcs(js, null);
+            return .replied;
+        }
+        if (eq(u8, m, "sendLine")) {
+            // pm2's sendLineToStdin, with its error messages.
+            const id_text = req.str("pm_id") orelse return d.fail("pm_id or line field missing", .{});
+            const line = req.str("line") orelse return d.fail("pm_id or line field missing", .{});
+            if (line.len == 0) return d.fail("pm_id or line field missing", .{});
+            const id = std.fmt.parseInt(u32, id_text, 10) catch return d.fail("Process with ID <{s}> unknown.", .{id_text});
+            const p = d.byId(id) orelse return d.fail("Process with ID <{d}> unknown.", .{id});
+            if (isCluster(p)) return d.fail("Cannot send line to processes in cluster mode", .{});
+            if ((p.status != .online and p.status != .launching) or p.stdin_fd < 0) return d.fail("Process with ID <{d}> offline.", .{id});
+            // Non-blocking, so an app that never reads its stdin cannot stall
+            // the daemon; a line that does not fit in the pipe is refused.
+            const n = c.write(p.stdin_fd, line.ptr, line.len);
+            if (n < 0) {
+                const e = sys.errno();
+                if (e == .AGAIN) return d.fail("Process with ID <{d}> is not reading its stdin", .{id});
+                return d.fail("Process with ID <{d}> closed its stdin", .{id});
+            }
+            if (@as(usize, @intCast(n)) < line.len) return d.fail("Process with ID <{d}> is not reading its stdin", .{id});
+            try js.beginObject();
+            try js.objectField("pm_id");
+            try js.write(id);
+            try js.objectField("line");
+            try js.write(line);
+            try js.endObject();
             return .replied;
         }
         if (eq(u8, m, "subscribe")) {

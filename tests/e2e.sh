@@ -157,6 +157,26 @@ wait_for "the cron starts a stopped app again" '.[] | select(.name=="cron") | .p
 rtz delete cron >/dev/null
 check "a bad cron pattern is refused" "[RTZ][ERROR] Cron pattern error: invalid field in '61 * * * *'" sh -c "\"$RTZ\" start 'sleep 5' --name badcron --cron '61 * * * *' 2>&1 >/dev/null"
 
+# --- send / attach: stdin of fork-mode apps -----------------------------------
+cat > reader.sh <<'SH'
+#!/bin/sh
+while read -r l; do echo "got: $l"; done
+SH
+chmod +x reader.sh
+rtz start ./reader.sh --name reader >/dev/null
+reader=$(field '.[] | select(.name=="reader") | .pm_id')
+rtz send "$reader" "hello stdin" >/dev/null
+wait_for_log() { for _ in $(seq 30); do grep -q "$1" "$RTZ_HOME/logs/reader-out.log" 2>/dev/null && break; sleep 0.1; done; }
+wait_for_log "got: hello stdin"
+check "send writes a line to the app's stdin" "got: hello stdin" sh -c "grep 'hello stdin' '$RTZ_HOME/logs/reader-out.log'"
+out=$( (sleep 0.5; echo typed; sleep 0.5) | timeout 5 "$RTZ" attach "$reader" 2>&1)
+check "attach sends typed lines and shows the output" "got: typed" echo "$out"
+check "send to an unknown id fails as in pm2" "[RTZ][ERROR] Process with ID <999> unknown." sh -c "\"$RTZ\" send 999 x 2>&1 >/dev/null"
+rtz stop reader >/dev/null
+check "send to a stopped app fails" "[RTZ][ERROR] Process with ID <$reader> offline." sh -c "\"$RTZ\" send $reader x 2>&1 >/dev/null"
+check "attach needs a pm_id" "[RTZ][ERROR] pm_id must be a process number (not a process name)" sh -c "\"$RTZ\" attach reader 2>&1 >/dev/null"
+rtz delete reader >/dev/null
+
 # --- ecosystem file: env_<name>, --only, namespace -------------------------
 cat > ecosystem.json <<EOF
 { "apps": [

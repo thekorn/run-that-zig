@@ -462,6 +462,8 @@ const usage =
     \\  scale <name> <N|+N|-N>             set, add or remove instances
     \\  reset <target>                     reset restart counters
     \\  sendSignal <signal> <target>       send a signal to processes
+    \\  send <pm_id> <line>                write a line to a fork-mode app's stdin
+    \\  attach <pm_id> [separator]         show an app's output and send it what you type
     \\  pid [name]                         print pids
     \\  id <name>                          print the pm_ids of an app
     \\  env <id>                           print a process's environment
@@ -638,6 +640,14 @@ pub fn run(a: Allocator, argv: []const []const u8, env: *const std.process.Envir
         for (list.array.items) |p| msg("successfully sent signal {s} to process id {d}", .{ pos[0], fint(p, "pm_id") });
         return;
     }
+    if (eq(u8, cmd, "send")) {
+        if (pos.len < 2) return printErr("usage: rtz send <pm_id> <line>", .{});
+        var cl = try x.client();
+        const line = try a.print("{s}\n", .{pos[1]});
+        _ = try cl.call("sendLine", .{ .pm_id = pos[0], .line = line });
+        return printList(a, &out, try cl.call("list", .{}), env);
+    }
+    if (eq(u8, cmd, "attach")) return cmdAttach(x);
     if (eq(u8, cmd, "pid")) {
         var cl = try x.client();
         const list = try cl.call("list", .{});
@@ -669,6 +679,55 @@ pub fn run(a: Allocator, argv: []const []const u8, env: *const std.process.Envir
         if (eq(u8, cmd, name)) return cmdModuleConf(x, cmd);
     }
     return printErr("unknown command '{s}'. Run `rtz help`.", .{cmd});
+}
+
+/// pm2's attach: prints the app's output as it comes and sends every line
+/// typed on stdin, followed by the separator (a newline by default). One
+/// connection receives the log events, another sends the lines, so replies
+/// and events never mix. Ends at end of input, as pm2's readline does.
+fn cmdAttach(x: Ctx) !void {
+    const pos = x.p.positional.items;
+    if (pos.len == 0) return printErr("missing required argument 'pm_id'", .{});
+    const id = std.fmt.parseInt(i64, pos[0], 10) catch return printErr("pm_id must be a process number (not a process name)", .{});
+    const sep = if (pos.len > 1) pos[1] else "\n";
+    var events = try x.client();
+    var sender = try x.client();
+    _ = try events.call("subscribe", .{});
+
+    var input: std.ArrayList(u8) = .empty;
+    var fds = [_]c.pollfd{
+        .{ .fd = 0, .events = c.POLL.IN, .revents = 0 },
+        .{ .fd = events.fd, .events = c.POLL.IN, .revents = 0 },
+    };
+    while (true) {
+        if (c.poll(&fds, fds.len, -1) < 0) {
+            if (sys.errno() == .INTR) continue;
+            return error.SysCall;
+        }
+        if (fds[1].revents != 0) {
+            var tmp: [65536]u8 = undefined;
+            const n = c.read(events.fd, &tmp, tmp.len);
+            if (n <= 0) return printErr("daemon closed the connection", .{});
+            try events.buf.appendSlice(x.a, tmp[0..@intCast(n)]);
+            while (std.mem.findScalar(u8, events.buf.items, '\n') != null) {
+                const ev = (try events.readMessage()).?;
+                if (!std.mem.eql(u8, fstr(ev, "event"), "log") or fint(ev, "pm_id") != id) continue;
+                sys.writeAll(1, fstr(ev, "data"));
+            }
+        }
+        if (fds[0].revents != 0) {
+            var tmp: [4096]u8 = undefined;
+            const n = c.read(0, &tmp, tmp.len);
+            if (n < 0 and sys.errno() == .INTR) continue;
+            if (n <= 0) return;
+            try input.appendSlice(x.a, tmp[0..@intCast(n)]);
+            while (std.mem.findScalar(u8, input.items, '\n')) |nl| {
+                const line = try x.a.print("{s}{s}", .{ input.items[0..nl], sep });
+                _ = sender.call("sendLine", .{ .pm_id = id, .line = line }) catch {};
+                input.replaceRangeAssumeCapacity(0, nl + 1, &.{});
+            }
+        }
+    }
 }
 
 /// pm2's env: every pm2_env key as `key: value`, with the app's environment

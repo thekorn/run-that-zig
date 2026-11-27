@@ -55,7 +55,8 @@ Supported commands: `start`, `stop`, `restart`, `reload`, `delete`, `list`
 (`ls`, `l`, `ps`, `status`), `jlist`, `prettylist`, `describe`, `logs`,
 `flush`, `reloadLogs`, `save`, `resurrect`, `reset`, `sendSignal`, `pid`,
 `scale`, `startup`, `unstartup`, `ping`, `kill`, `startOrRestart`,
-`startOrReload`, `startOrGracefulReload`, `cleardump`, `id`, `env`, `update`, and the module commands
+`startOrReload`, `startOrGracefulReload`, `cleardump`, `id`, `env`, `update`,
+`send`, `attach`, and the module commands
 `install`, `uninstall`, `set`, `unset`, `get`, `conf`, `config`. Run `rtz help` for the start options.
 
 Targets work as in pm2: an id, a name, a namespace, `all`, or a config file.
@@ -74,6 +75,13 @@ like `300M`, is a string. It covers block mappings and lists, flow `[...]` and
 `{...}`, quoted strings, `|`/`>` block text, and comments. Anchors, aliases,
 tags, multi-line quoted strings and multiple documents are rejected with the
 line number.
+
+As in pm2's fork mode, an app's stdin is a pipe the daemon keeps open, so an
+app reading stdin waits for input instead of seeing end of file.
+`rtz send <pm_id> <line>` writes a line to it, and `rtz attach <pm_id>
+[separator]` shows the app's output and sends every line you type (ended by
+the separator instead of a newline when one is given). Cluster instances
+get `/dev/null`, and both commands refuse them, as pm2 does.
 
 ## Startup scripts
 
