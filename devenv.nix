@@ -7,11 +7,8 @@
     package = pkgs.zig_0_17;
   };
 
-  packages = [
-    pkgs.nodejs # evaluates .config.js ecosystem files
-    pkgs.jq # used by tests/e2e.sh
-    (pkgs.callPackage ./nix/zig-cov.nix { zig = pkgs.zig_0_17; })
-  ];
+  # Shared with the flake's devShell.
+  packages = import ./nix/dev-packages.nix { inherit pkgs; };
 
   # Unit-test line coverage of src/; extra arguments go to zig-cov, such as
   # --format=html --output=coverage.html.

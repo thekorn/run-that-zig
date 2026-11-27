@@ -18,9 +18,11 @@ nix profile add github:thekorn/run-that-zig           # install rtz
 nix build                                             # in a checkout: ./result/bin/rtz
 ```
 
-The flake builds rtz for Linux (x86_64, aarch64) and aarch64-darwin. It only
-packages rtz; the development environment is devenv (below). flake.lock and
-devenv.lock pin the same nixpkgs, so both use the same Zig. When the
+The flake builds rtz for Linux (x86_64, aarch64) and aarch64-darwin.
+`nix develop` provides the same tools as `devenv shell` (below), from
+nix/dev-packages.nix, but not devenv's `coverage` script or `devenv test`.
+flake.lock and devenv.lock pin the same nixpkgs, so both use the same Zig; they
+are updated separately (`nix flake update`, `devenv update`). When the
 dependencies in build.zig.zon change, update the hash in nix/rtz.nix.
 
 ## Build and test
