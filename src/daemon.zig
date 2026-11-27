@@ -157,7 +157,7 @@ pub const Daemon = struct {
     rotator: logrotate.Rotator,
 
     fn fail(d: *Daemon, comptime fmt: []const u8, args: anytype) Failure {
-        const msg = std.fmt.bufPrint(&d.err_buf, fmt, args) catch d.err_buf[0..];
+        const msg = std.mem.print(&d.err_buf, fmt, args) catch d.err_buf[0..];
         d.err_len = msg.len;
         return error.Reported;
     }
@@ -177,7 +177,7 @@ pub const Daemon = struct {
         // Written before listening: systemd reads PIDFile= as soon as the
         // client that started the daemon exits.
         var pidbuf: [32]u8 = undefined;
-        try sys.writeFileAtomic(d.gpa, d.home.pid_file, try std.fmt.bufPrint(&pidbuf, "{d}", .{c.getpid()}));
+        try sys.writeFileAtomic(d.gpa, d.home.pid_file, try std.mem.print(&pidbuf, "{d}", .{c.getpid()}));
         _ = c.unlink(d.home.sock.ptr);
         d.listen_fd = try sys.listenUnix(d.home.sock);
         app_file_limit = sys.raiseFileLimit();
@@ -368,7 +368,7 @@ pub const Daemon = struct {
             p.reload = .none;
             p.reload_deadline = null;
             var pidbuf: [32]u8 = undefined;
-            sys.writeFileAtomic(d.gpa, p.pid_path, std.fmt.bufPrint(&pidbuf, "{d}", .{p.pid}) catch unreachable) catch {};
+            sys.writeFileAtomic(d.gpa, p.pid_path, std.mem.print(&pidbuf, "{d}", .{p.pid}) catch unreachable) catch {};
             d.pumpReload();
             return;
         }
@@ -535,11 +535,11 @@ pub const Daemon = struct {
             return .{ .cpu_ns = @intCast(ticks * tb.numer / tb.denom), .rss_bytes = info.resident_size };
         }
         var pb: [64]u8 = undefined;
-        const stat_path = std.fmt.bufPrint(&pb, "/proc/{d}/stat", .{pid}) catch return null;
+        const stat_path = std.mem.print(&pb, "/proc/{d}/stat", .{pid}) catch return null;
         const stat = sys.readFileAlloc(d.gpa, stat_path, 4096) catch return null;
         defer d.gpa.free(stat);
         // Fields after "(comm)": state is field 3, utime 14, stime 15, rss 24.
-        const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return null;
+        const close_paren = std.mem.findScalarLast(u8, stat, ')') orelse return null;
         var it = std.mem.tokenizeScalar(u8, stat[close_paren + 1 ..], ' ');
         var field: usize = 3;
         var utime: u64 = 0;
@@ -599,8 +599,8 @@ pub const Daemon = struct {
         if (cfg.name.len == 0) return d.fail("invalid app config: empty name", .{});
 
         const safe = try paths.fileSafeName(a, cfg.name);
-        var out_path: [:0]const u8 = if (cfg.pm_out_log_path) |s| try sys.dupeZ(a, s) else try std.fmt.allocPrintSentinel(a, "{s}/{s}-out.log", .{ d.home.logs, safe }, 0);
-        var err_path: [:0]const u8 = if (cfg.pm_err_log_path) |s| try sys.dupeZ(a, s) else try std.fmt.allocPrintSentinel(a, "{s}/{s}-error.log", .{ d.home.logs, safe }, 0);
+        var out_path: [:0]const u8 = if (cfg.pm_out_log_path) |s| try sys.dupeZ(a, s) else try a.printSentinel("{s}/{s}-out.log", .{ d.home.logs, safe }, 0);
+        var err_path: [:0]const u8 = if (cfg.pm_err_log_path) |s| try sys.dupeZ(a, s) else try a.printSentinel("{s}/{s}-error.log", .{ d.home.logs, safe }, 0);
         var log_path: ?[:0]const u8 = if (cfg.pm_log_path) |s| try sys.dupeZ(a, s) else null;
         // As pm2's executeApp: unmerged logs and every pid file get -<pm_id>.
         if (!cfg.merge_logs) {
@@ -608,7 +608,7 @@ pub const Daemon = struct {
             err_path = try idSuffix(a, err_path, ".log", p.pm_id);
             if (log_path) |lp| log_path = try idSuffix(a, lp, ".log", p.pm_id);
         }
-        const pid_path = if (cfg.pm_pid_path) |s| try idSuffix(a, s, ".pid", p.pm_id) else try std.fmt.allocPrintSentinel(a, "{s}/{s}-{d}.pid", .{ d.home.pids, safe, p.pm_id }, 0);
+        const pid_path = if (cfg.pm_pid_path) |s| try idSuffix(a, s, ".pid", p.pm_id) else try a.printSentinel("{s}/{s}-{d}.pid", .{ d.home.pids, safe, p.pm_id }, 0);
 
         // The watcher borrows paths from the old config; restart re-creates it.
         d.disableWatch(p);
@@ -684,7 +684,7 @@ pub const Daemon = struct {
             dlog("App [{s}:{d}] failed to start: {s}", .{ p.cfg.name, p.pm_id, msg });
             if (p.err_fd >= 0) {
                 var buf: [1200]u8 = undefined;
-                sys.writeAll(p.err_fd, std.fmt.bufPrint(&buf, "rtz: failed to start: {s}\n", .{msg}) catch msg);
+                sys.writeAll(p.err_fd, std.mem.print(&buf, "rtz: failed to start: {s}\n", .{msg}) catch msg);
             }
             d.publishProcess(p, "errored");
             if (e != error.Reported) return d.fail("{s}", .{msg});
@@ -721,11 +721,11 @@ pub const Daemon = struct {
         while (it.next()) |e| try env.put(a, e.key_ptr.*, e.value_ptr.*);
         try env.put(a, "name", p.cfg.name);
         try env.put(a, "namespace", p.cfg.namespace);
-        try env.put(a, "pm_id", try std.fmt.allocPrint(a, "{d}", .{p.pm_id}));
-        try env.put(a, p.cfg.instance_var, try std.fmt.allocPrint(a, "{d}", .{p.instance}));
+        try env.put(a, "pm_id", try a.print("{d}", .{p.pm_id}));
+        try env.put(a, p.cfg.instance_var, try a.print("{d}", .{p.instance}));
         if (p.cfg.increment_var) |iv| {
             const base = std.fmt.parseInt(i64, p.cfg.env.map.get(iv) orelse "0", 10) catch 0;
-            try env.put(a, iv, try std.fmt.allocPrint(a, "{d}", .{base + p.instance}));
+            try env.put(a, iv, try a.print("{d}", .{base + p.instance}));
         }
         if (cluster) try env.put(a, "RTZ_IPC_FD", "3");
         const shared_fd: c.fd_t = if (cluster) d.sharedSocket(p) else -1;
@@ -736,7 +736,7 @@ pub const Daemon = struct {
         try env.put(a, "RTZ_HOME", d.home.root);
         var envp: std.ArrayList(?[*:0]const u8) = .empty;
         var eit = env.iterator();
-        while (eit.next()) |e| try envp.append(a, try std.fmt.allocPrintSentinel(a, "{s}={s}", .{ e.key_ptr.*, e.value_ptr.* }, 0));
+        while (eit.next()) |e| try envp.append(a, try a.printSentinel("{s}={s}", .{ e.key_ptr.*, e.value_ptr.* }, 0));
         try envp.append(a, null);
 
         const cwd = try sys.dupeZ(a, p.cfg.pm_cwd);
@@ -822,7 +822,7 @@ pub const Daemon = struct {
         p.last_sample = 0;
         p.cpu = 0;
         var pidbuf: [32]u8 = undefined;
-        sys.writeFileAtomic(d.gpa, p.pid_path, std.fmt.bufPrint(&pidbuf, "{d}", .{pid}) catch unreachable) catch {};
+        sys.writeFileAtomic(d.gpa, p.pid_path, std.mem.print(&pidbuf, "{d}", .{pid}) catch unreachable) catch {};
         if (p.cfg.watch and p.watcher == null) d.enableWatch(p);
         dlog("App [{s}:{d}] online", .{ p.cfg.name, p.pm_id });
         d.publishProcess(p, "online");
@@ -839,7 +839,7 @@ pub const Daemon = struct {
         }
         p.reload = .none;
         p.reload_deadline = null;
-        if (std.mem.indexOfScalar(u32, d.reload_queue.items, p.pm_id)) |i| _ = d.reload_queue.orderedRemove(i);
+        if (std.mem.findScalar(u32, d.reload_queue.items, p.pm_id)) |i| _ = d.reload_queue.orderedRemove(i);
         if (p.pid <= 0) {
             p.status = .stopped;
             return;
@@ -1119,7 +1119,7 @@ pub const Daemon = struct {
             const prefix = w.buffered();
             var rest = data;
             while (rest.len > 0) {
-                const end = if (std.mem.indexOfScalar(u8, rest, '\n')) |i| i + 1 else rest.len;
+                const end = if (std.mem.findScalar(u8, rest, '\n')) |i| i + 1 else rest.len;
                 if (s.at_line_start) {
                     sys.writeAll(fd, prefix);
                     if (p.log_fd >= 0) sys.writeAll(p.log_fd, prefix);
@@ -1232,7 +1232,7 @@ pub const Daemon = struct {
                 return;
             };
         }
-        while (std.mem.indexOfScalar(u8, conn.in.items, '\n')) |nl| {
+        while (std.mem.findScalar(u8, conn.in.items, '\n')) |nl| {
             const line = d.gpa.dupe(u8, conn.in.items[0..nl]) catch return;
             defer d.gpa.free(line);
             std.mem.copyForwards(u8, conn.in.items, conn.in.items[nl + 1 ..]);
@@ -1280,7 +1280,7 @@ pub const Daemon = struct {
             const v = r.params.get(key) orelse return null;
             return switch (v) {
                 .string => |s| s,
-                .integer => |i| std.fmt.allocPrint(r.a, "{d}", .{i}) catch null,
+                .integer => |i| r.a.print("{d}", .{i}) catch null,
                 else => null,
             };
         }
@@ -1437,7 +1437,7 @@ pub const Daemon = struct {
                 if (rolling and isCluster(p) and p.status == .online and p.pid > 0) {
                     // pm2's reload of cluster instances: one at a time, with
                     // the old process serving until the new one listens.
-                    if (p.reload == .none and std.mem.indexOfScalar(u32, d.reload_queue.items, id) == null)
+                    if (p.reload == .none and std.mem.findScalar(u32, d.reload_queue.items, id) == null)
                         try d.reload_queue.append(d.gpa, id);
                 } else if (p.pid > 0) {
                     p.after_stop = .restart;
@@ -1536,7 +1536,7 @@ pub const Daemon = struct {
     fn pendingDone(d: *Daemon, pd: Pending) bool {
         for (pd.ids) |id| if (d.byId(id)) |p| {
             if (p.status == .stopping or p.after_stop != .none or p.reload != .none) return false;
-            if (std.mem.indexOfScalar(u32, d.reload_queue.items, id) != null) return false;
+            if (std.mem.findScalar(u32, d.reload_queue.items, id) != null) return false;
         };
         return true;
     }
@@ -1640,7 +1640,7 @@ pub const Daemon = struct {
     fn writeProcs(d: *Daemon, js: *Stringify, ids: ?[]const u32) !void {
         try js.beginArray();
         for (d.procs.items) |p| {
-            if (ids) |list| if (std.mem.indexOfScalar(u32, list, p.pm_id) == null) continue;
+            if (ids) |list| if (std.mem.findScalar(u32, list, p.pm_id) == null) continue;
             try writeProc(js, p);
         }
         try js.endArray();
@@ -1713,7 +1713,7 @@ fn idSuffix(a: Allocator, path: []const u8, ext: []const u8, id: u32) ![:0]const
     var i = stem.len;
     while (i > 0 and std.ascii.isDigit(stem[i - 1])) i -= 1;
     if (i < stem.len and i > 0 and stem[i - 1] == '-') stem = stem[0 .. i - 1];
-    return std.fmt.allocPrintSentinel(a, "{s}-{d}{s}", .{ stem, id, ext }, 0);
+    return a.printSentinel("{s}-{d}{s}", .{ stem, id, ext }, 0);
 }
 
 test idSuffix {

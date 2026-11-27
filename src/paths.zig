@@ -20,17 +20,17 @@ pub const Home = struct {
         const root = if (env.get("RTZ_HOME")) |h|
             try a.dupe(u8, h)
         else
-            try std.fmt.allocPrint(a, "{s}/.rtz", .{env.get("HOME") orelse "/tmp"});
+            try a.print("{s}/.rtz", .{env.get("HOME") orelse "/tmp"});
         return .{
             .root = root,
-            .logs = try std.fmt.allocPrint(a, "{s}/logs", .{root}),
-            .pids = try std.fmt.allocPrint(a, "{s}/pids", .{root}),
-            .sock = try std.fmt.allocPrintSentinel(a, "{s}/rtz.sock", .{root}, 0),
-            .pid_file = try std.fmt.allocPrintSentinel(a, "{s}/rtz.pid", .{root}, 0),
-            .log_file = try std.fmt.allocPrintSentinel(a, "{s}/rtz.log", .{root}, 0),
-            .dump = try std.fmt.allocPrint(a, "{s}/dump.rtz", .{root}),
-            .preload = try std.fmt.allocPrintSentinel(a, "{s}/rtz-cluster.js", .{root}, 0),
-            .module_conf = try std.fmt.allocPrint(a, "{s}/module_conf.json", .{root}),
+            .logs = try a.print("{s}/logs", .{root}),
+            .pids = try a.print("{s}/pids", .{root}),
+            .sock = try a.printSentinel("{s}/rtz.sock", .{root}, 0),
+            .pid_file = try a.printSentinel("{s}/rtz.pid", .{root}, 0),
+            .log_file = try a.printSentinel("{s}/rtz.log", .{root}, 0),
+            .dump = try a.print("{s}/dump.rtz", .{root}),
+            .preload = try a.printSentinel("{s}/rtz-cluster.js", .{root}, 0),
+            .module_conf = try a.print("{s}/module_conf.json", .{root}),
         };
     }
 };

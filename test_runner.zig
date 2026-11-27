@@ -47,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
 
     printer.fmt("\r\x1b[0K", .{}); // beginning of line and clear to end of line
 
-    var after_each: std.ArrayList(std.builtin.TestFn) = .empty;
+    var after_each: std.ArrayList(std.lang.TestFn) = .empty;
     defer after_each.deinit(allocator);
 
     initTestAllocator();
@@ -74,7 +74,7 @@ pub fn main(init: std.process.Init) !void {
 
         const is_unnamed_test = isUnnamed(t);
         if (env.filter) |f| {
-            if (!is_unnamed_test and std.mem.indexOf(u8, t.name, f) == null) {
+            if (!is_unnamed_test and std.mem.find(u8, t.name, f) == null) {
                 continue;
             }
         }
@@ -235,7 +235,7 @@ const SlowTracker = struct {
         {
             // Optimization to avoid shifting the dequeue for the common case
             // where the test isn't one of our slowest.
-            const fastest_of_the_slow = slowest.peekMin() orelse unreachable;
+            const fastest_of_the_slow = slowest.peekMin().?;
             if (fastest_of_the_slow.ns > ns) {
                 // the test was faster than our fastest slow test, don't add
                 return ns;
@@ -296,10 +296,10 @@ pub const panic = std.debug.FullPanic(struct {
     }
 }.panicFn);
 
-fn isUnnamed(t: std.builtin.TestFn) bool {
+fn isUnnamed(t: std.lang.TestFn) bool {
     const marker = ".test_";
     const test_name = t.name;
-    const index = std.mem.indexOf(u8, test_name, marker) orelse return false;
+    const index = std.mem.find(u8, test_name, marker) orelse return false;
     _ = std.fmt.parseInt(u32, test_name[index + marker.len ..], 10) catch return false;
     return true;
 }
@@ -313,14 +313,14 @@ fn initTestAllocator() void {
     });
 }
 
-fn isSetup(t: std.builtin.TestFn) bool {
+fn isSetup(t: std.lang.TestFn) bool {
     return std.mem.endsWith(u8, t.name, "tests:beforeAll");
 }
 
-fn isTeardown(t: std.builtin.TestFn) bool {
+fn isTeardown(t: std.lang.TestFn) bool {
     return std.mem.endsWith(u8, t.name, "tests:afterAll");
 }
 
-fn isAfterEach(t: std.builtin.TestFn) bool {
+fn isAfterEach(t: std.lang.TestFn) bool {
     return std.mem.endsWith(u8, t.name, "tests:afterEach");
 }

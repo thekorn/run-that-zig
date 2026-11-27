@@ -87,7 +87,7 @@ pub const Watcher = struct {
             const name = std.mem.sliceTo(&ent.name, 0);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
             if (ent.type != linux.DT.DIR and ent.type != linux.DT.UNKNOWN) continue;
-            const child = try std.fmt.allocPrint(a, "{s}/{s}", .{ path, name });
+            const child = try a.print("{s}/{s}", .{ path, name });
             if (ent.type == linux.DT.UNKNOWN) {
                 const cz = try sys.dupeZ(a, child);
                 const probe = c.opendir(cz.ptr) orelse continue;
@@ -120,7 +120,7 @@ pub const Watcher = struct {
                     _ = w.paths.remove(ev.wd);
                     continue;
                 }
-                const abs = if (name.len == 0) dir else std.fmt.allocPrint(w.arena.allocator(), "{s}/{s}", .{ dir, name }) catch continue;
+                const abs = if (name.len == 0) dir else w.arena.allocator().print("{s}/{s}", .{ dir, name }) catch continue;
                 if (w.ignored(abs)) continue;
                 if (ev.mask & linux.IN.ISDIR != 0 and ev.mask & (linux.IN.CREATE | linux.IN.MOVED_TO) != 0) {
                     w.addTree(abs) catch {};
@@ -191,7 +191,7 @@ pub const Watcher = struct {
         while (c.readdir(dir)) |ent| {
             const name = std.mem.sliceTo(&ent.name, 0);
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            const child = try std.fmt.allocPrint(a, "{s}/{s}", .{ path, name });
+            const child = try a.print("{s}/{s}", .{ path, name });
             if (names.getPtr(name)) |seen| {
                 seen.* = w.scan;
                 // A file replaced by rename keeps its name but needs a new watch.
@@ -207,7 +207,7 @@ pub const Watcher = struct {
         while (i > 0) {
             i -= 1;
             if (names.values()[i] == w.scan) continue;
-            const child = try std.fmt.allocPrint(a, "{s}/{s}", .{ path, names.keys()[i] });
+            const child = try a.print("{s}/{s}", .{ path, names.keys()[i] });
             names.swapRemoveAt(i);
             if (changed == null and !w.ignored(child)) changed = child;
         }
@@ -268,7 +268,7 @@ pub fn isIgnored(rel: []const u8, patterns: ?[]const []const u8) bool {
         if (std.mem.startsWith(u8, pat, "./")) pat = pat[2..];
         while (pat.len > 1 and pat[pat.len - 1] == '/') pat = pat[0 .. pat.len - 1];
         if (pat.len == 0) continue;
-        if (std.mem.indexOfScalar(u8, pat, '/') == null) {
+        if (std.mem.findScalar(u8, pat, '/') == null) {
             var it = std.mem.splitScalar(u8, rel, '/');
             while (it.next()) |seg| if (glob(pat, seg)) return true;
         } else {
@@ -337,10 +337,10 @@ test "watcher reports changes recursively and skips ignored paths" {
     var cleanup: std.heap.ArenaAllocator = .init(gpa);
     defer cleanup.deinit();
     defer _ = sys.captureOutput(cleanup.allocator(), &.{ "/bin/rm", "-rf", dir }) catch {};
-    const sub = try std.fmt.allocPrint(gpa, "{s}/src", .{dir});
+    const sub = try gpa.print("{s}/src", .{dir});
     defer gpa.free(sub);
     try sys.mkdirP(gpa, sub);
-    const log = try std.fmt.allocPrint(gpa, "{s}/out.log", .{dir});
+    const log = try gpa.print("{s}/out.log", .{dir});
     defer gpa.free(log);
 
     const w = try Watcher.create(gpa, dir, &.{}, null, &.{log});
@@ -355,7 +355,7 @@ test "watcher reports changes recursively and skips ignored paths" {
     try std.testing.expectEqualStrings("src/app.js", w.drain().?);
 
     // A directory created after start is watched too.
-    const fresh = try std.fmt.allocPrint(gpa, "{s}/src/new", .{dir});
+    const fresh = try gpa.print("{s}/src/new", .{dir});
     defer gpa.free(fresh);
     try sys.mkdirP(gpa, fresh);
     try std.testing.expectEqualStrings("src/new", w.drain().?);
@@ -366,7 +366,7 @@ test "watcher reports changes recursively and skips ignored paths" {
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 
 fn touch(gpa: Allocator, comptime fmt: []const u8, dir: []const u8) !void {
-    const p = try std.fmt.allocPrintSentinel(gpa, fmt, .{dir}, 0);
+    const p = try gpa.printSentinel(fmt, .{dir}, 0);
     defer gpa.free(p);
     const fd = sys.openAppend(p);
     sys.writeAll(fd, "x");

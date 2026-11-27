@@ -36,7 +36,7 @@ const Parser = struct {
 
     fn fail(p: *Parser, num: usize, comptime fmt: []const u8, args: anytype) Error {
         p.diag.line = num;
-        p.diag.msg = std.fmt.bufPrint(&p.diag.buf, fmt, args) catch p.diag.buf[0..];
+        p.diag.msg = std.mem.print(&p.diag.buf, fmt, args) catch p.diag.buf[0..];
         return error.Invalid;
     }
 
@@ -158,7 +158,7 @@ const Parser = struct {
                 var text = rest;
                 while (!try flowClosed(p, l.num, text)) {
                     const next = p.peek() orelse return p.fail(l.num, "unterminated flow collection", .{});
-                    text = try std.fmt.allocPrint(p.a, "{s} {s}", .{ text, stripComment(next.text) });
+                    text = try p.a.print("{s} {s}", .{ text, stripComment(next.text) });
                     p.i += 1;
                 }
                 return p.inlineValue(l.num, text);
@@ -173,7 +173,7 @@ const Parser = struct {
                     if (t.len == 0 or t[0] == '#' or n.indent <= parent) break;
                     // A key or item here is misplaced, not part of the scalar.
                     if (isSeqItem(t) or try p.keyEnd(n) != null) break;
-                    text = try std.fmt.allocPrint(p.a, "{s} {s}", .{ text, std.mem.trim(u8, stripComment(t), " ") });
+                    text = try p.a.print("{s} {s}", .{ text, std.mem.trim(u8, stripComment(t), " ") });
                     p.i += 1;
                 }
                 return resolvePlain(p.a, text);
@@ -538,7 +538,7 @@ fn expectYamlError(yaml: []const u8, line: usize, msg_part: []const u8) !void {
     var diag: Diag = .{};
     try std.testing.expectError(error.Invalid, parse(arena.allocator(), yaml, &diag));
     try std.testing.expectEqual(line, diag.line);
-    try std.testing.expect(std.mem.indexOf(u8, diag.msg, msg_part) != null);
+    try std.testing.expect(std.mem.find(u8, diag.msg, msg_part) != null);
 }
 
 test "pm2 ecosystem file" {

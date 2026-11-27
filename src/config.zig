@@ -27,7 +27,7 @@ pub var err_buf: [1024]u8 = undefined;
 pub var err_msg: []const u8 = "";
 
 fn invalid(comptime fmt: []const u8, args: anytype) Error {
-    err_msg = std.fmt.bufPrint(&err_buf, fmt, args) catch err_buf[0..];
+    err_msg = std.mem.print(&err_buf, fmt, args) catch err_buf[0..];
     return error.Invalid;
 }
 
@@ -68,8 +68,8 @@ fn getString(a: Allocator, obj: ObjectMap, keys: []const []const u8) Error!?[]co
 fn scalarString(a: Allocator, v: Value) Error!?[]const u8 {
     return switch (v) {
         .string, .number_string => |s| s,
-        .integer => |i| try std.fmt.allocPrint(a, "{d}", .{i}),
-        .float => |f| try std.fmt.allocPrint(a, "{d}", .{f}),
+        .integer => |i| try a.print("{d}", .{i}),
+        .float => |f| try a.print("{d}", .{f}),
         .bool => |b| if (b) "true" else "false",
         else => null,
     };
@@ -135,16 +135,16 @@ fn putEnv(a: Allocator, env: *std.json.ArrayHashMap([]const u8), v: Value, what:
 /// pm2's resolveHome plus path.resolve(cwd, p).
 fn resolvePath(a: Allocator, cwd: []const u8, p: []const u8, env: *const std.process.Environ.Map) Error![]const u8 {
     if (std.mem.startsWith(u8, p, "~/") or std.mem.eql(u8, p, "~")) {
-        return std.fs.path.resolve(a, &.{ env.get("HOME") orelse "/", p[1..] }) catch error.OutOfMemory;
+        return std.Io.Dir.path.resolveAlloc(a, &.{ env.get("HOME") orelse "/", p[1..] }) catch error.OutOfMemory;
     }
-    return std.fs.path.resolve(a, &.{ cwd, p }) catch error.OutOfMemory;
+    return std.Io.Dir.path.resolveAlloc(a, &.{ cwd, p }) catch error.OutOfMemory;
 }
 
 fn logPath(a: Allocator, obj: ObjectMap, key: []const u8, cwd: []const u8, ctx: Context) Error!?[]const u8 {
     const s = try getString(a, obj, &.{key}) orelse return null;
     if (std.mem.eql(u8, s, "NULL") or std.mem.eql(u8, s, "/dev/null")) return "/dev/null";
     const full = try resolvePath(a, cwd, s, ctx.env);
-    if (std.fs.path.dirname(full)) |dir| sys.mkdirP(a, dir) catch return invalid("Could not create folder {s}", .{dir});
+    if (std.Io.Dir.path.dirname(full)) |dir| sys.mkdirP(a, dir) catch return invalid("Could not create folder {s}", .{dir});
     return full;
 }
 
@@ -160,14 +160,14 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
 
     var name = try getString(a, obj, &.{"name"});
     if (name == null) {
-        const base = std.fs.path.basename(script);
-        const dot = std.mem.lastIndexOfScalar(u8, base, '.');
+        const base = std.Io.Dir.path.basename(script);
+        const dot = std.mem.findScalarLast(u8, base, '.');
         name = if (dot != null and dot.? > 0) base[0..dot.?] else base;
     }
 
     // `rtz start "python app.py --x"` runs through bash -c, named after the command.
     var interp_opt = try getString(a, obj, &.{ "interpreter", "exec_interpreter" });
-    if (std.mem.indexOfScalar(u8, script, ' ') != null) {
+    if (std.mem.findScalar(u8, script, ' ') != null) {
         if (get(obj, &.{"name"}) == null) name = script;
         args = try a.dupe([]const u8, &.{ "-c", script });
         script = if (try whichZ(a, "bash", ctx) != null) "bash" else "sh";
@@ -183,7 +183,7 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
 
     // Interpreter: explicit, by extension, "none" for executables, else node.
     var interp: []const u8 = interp_opt orelse blk: {
-        const ext = std.fs.path.extension(exec_path);
+        const ext = std.Io.Dir.path.extension(exec_path);
         for (interpreters) |entry| if (std.mem.eql(u8, ext, entry[0])) break :blk entry[1];
         break :blk if (sys.isExecutable(try sys.dupeZ(a, exec_path))) "none" else "node";
     };
@@ -291,7 +291,7 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     cfg.pm_pid_path = try logPath(a, obj, "pid_file", cwd, ctx);
     if (get(obj, &.{"log_file"})) |v| {
         if (v == .bool) {
-            if (v.bool) cfg.pm_log_path = try std.fmt.allocPrint(a, "{s}/{s}.log", .{ ctx.home.logs, try paths.fileSafeName(a, cfg.name) });
+            if (v.bool) cfg.pm_log_path = try a.print("{s}/{s}.log", .{ ctx.home.logs, try paths.fileSafeName(a, cfg.name) });
         } else cfg.pm_log_path = try logPath(a, obj, "log_file", cwd, ctx);
     }
     if (try getBool(obj, "disable_logs") orelse false) {
@@ -306,7 +306,7 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     while (it.next()) |e| try cfg.env.map.put(a, e.key_ptr.*, e.value_ptr.*);
     if (get(obj, &.{"env"})) |v| try putEnv(a, &cfg.env, v, "env");
     if (ctx.env_name) |en| {
-        const key = try std.fmt.allocPrint(a, "env_{s}", .{en});
+        const key = try a.print("env_{s}", .{en});
         if (obj.get(key)) |v| try putEnv(a, &cfg.env, v, key) else warn("Environment [{s}] is not defined in process file", .{en});
     }
     if (try getString(a, obj, &.{"port"})) |port| try cfg.env.map.put(a, "PORT", port);
@@ -332,7 +332,7 @@ pub fn resolveInstances(n: i64) u32 {
 }
 
 fn isJsRuntime(interp: []const u8) bool {
-    const base = std.fs.path.basename(interp);
+    const base = std.Io.Dir.path.basename(interp);
     return std.mem.startsWith(u8, base, "node") or std.mem.startsWith(u8, base, "bun");
 }
 
@@ -352,13 +352,13 @@ fn resolveList(a: Allocator, cwd: []const u8, items: []const []const u8, ctx: Co
 
 pub fn warn(comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
-    sys.writeAll(2, std.fmt.bufPrint(&buf, "{s}" ++ fmt ++ "\n", .{sys.tag(.warn)} ++ args) catch return);
+    sys.writeAll(2, std.mem.print(&buf, "{s}" ++ fmt ++ "\n", .{sys.tag(.warn)} ++ args) catch return);
 }
 
 /// pm2's isConfigFile.
 pub fn isConfigFile(name: []const u8) bool {
     for ([_][]const u8{ ".json", ".yml", ".yaml", ".config.js", ".config.cjs", ".config.mjs" }) |ext| {
-        if (std.mem.indexOf(u8, name, ext) != null) return true;
+        if (std.mem.find(u8, name, ext) != null) return true;
     }
     return false;
 }
@@ -366,7 +366,7 @@ pub fn isConfigFile(name: []const u8) bool {
 /// Loads an ecosystem file: JSON directly, JavaScript through node.
 pub fn loadFile(a: Allocator, path: []const u8, ctx: Context) Error!Value {
     const full = try resolvePath(a, ctx.cwd, path, ctx.env);
-    if (std.mem.indexOf(u8, path, ".yml") != null or std.mem.indexOf(u8, path, ".yaml") != null) {
+    if (std.mem.find(u8, path, ".yml") != null or std.mem.find(u8, path, ".yaml") != null) {
         const text = sys.readFileAlloc(a, full, 16 * 1024 * 1024) catch return invalid("File {s} not found", .{full});
         var diag: yaml.Diag = .{};
         return yaml.parse(a, text, &diag) catch |e| switch (e) {
@@ -374,7 +374,7 @@ pub fn loadFile(a: Allocator, path: []const u8, ctx: Context) Error!Value {
             else => e,
         };
     }
-    const text = if (std.mem.indexOf(u8, path, ".json") != null)
+    const text = if (std.mem.find(u8, path, ".json") != null)
         sys.readFileAlloc(a, full, 16 * 1024 * 1024) catch return invalid("File {s} not found", .{full})
     else
         try evalJsConfig(a, full, ctx);

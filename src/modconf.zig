@@ -31,7 +31,7 @@ pub fn save(a: Allocator, path: []const u8, root: ObjectMap) !void {
 
 /// pm2's splitKey(): "mod:key" or "mod.key" (dots win), quotes removed.
 pub fn splitKey(a: Allocator, key: []const u8) ![]const []const u8 {
-    const sep: u8 = if (std.mem.indexOfScalar(u8, key, '.') != null) '.' else if (std.mem.indexOfScalar(u8, key, ':') != null) ':' else return a.dupe([]const u8, &.{key});
+    const sep: u8 = if (std.mem.findScalar(u8, key, '.') != null) '.' else if (std.mem.findScalar(u8, key, ':') != null) ':' else return a.dupe([]const u8, &.{key});
     var parts: std.ArrayList([]const u8) = .empty;
     var it = std.mem.tokenizeScalar(u8, key, sep);
     while (it.next()) |p| {
@@ -82,7 +82,7 @@ pub fn unset(a: Allocator, root: *ObjectMap, key: []const u8) !bool {
 /// set yet, and records it as installed.
 pub fn install(a: Allocator, root: *ObjectMap) !void {
     for (logrotate.defaults) |d| {
-        const key = try std.fmt.allocPrint(a, "{s}:{s}", .{ logrotate.module_name, d.key });
+        const key = try a.print("{s}:{s}", .{ logrotate.module_name, d.key });
         if (try get(a, root.*, key) == null) try set(a, root, key, d.value);
     }
     var entry: ObjectMap = .empty;
@@ -104,8 +104,8 @@ pub fn valueText(a: Allocator, v: Value) ![]const u8 {
         .string => |s| s,
         .bool => |b| if (b) "true" else "false",
         .null => "null",
-        .integer => |n| try std.fmt.allocPrint(a, "{d}", .{n}),
-        .float => |f| try std.fmt.allocPrint(a, "{d}", .{f}),
+        .integer => |n| try a.print("{d}", .{n}),
+        .float => |f| try a.print("{d}", .{f}),
         .number_string => |s| s,
         .array, .object => "[object Object]",
     };

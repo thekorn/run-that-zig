@@ -85,8 +85,8 @@ fn text(a: Allocator, v: Value) ![]const u8 {
     return switch (v) {
         .string => |s| s,
         .bool => |b| if (b) "true" else "false",
-        .integer => |n| try std.fmt.allocPrint(a, "{d}", .{n}),
-        .float => |f| try std.fmt.allocPrint(a, "{d}", .{f}),
+        .integer => |n| try a.print("{d}", .{n}),
+        .float => |f| try a.print("{d}", .{f}),
         else => "",
     };
 }
@@ -177,7 +177,7 @@ pub const Cron = struct {
         while (parts.next()) |part| {
             var range = part;
             var step: u64 = 1;
-            if (std.mem.indexOfScalar(u8, part, '/')) |i| {
+            if (std.mem.findScalar(u8, part, '/')) |i| {
                 range = part[0..i];
                 step = std.fmt.parseInt(u6, part[i + 1 ..], 10) catch return error.BadField;
                 if (step == 0) return error.BadField;
@@ -185,7 +185,7 @@ pub const Cron = struct {
             var lo: u64 = min;
             var hi: u64 = max;
             if (!std.mem.eql(u8, range, "*") and !std.mem.eql(u8, range, "?")) {
-                if (std.mem.indexOfScalar(u8, range, '-')) |i| {
+                if (std.mem.findScalar(u8, range, '-')) |i| {
                     lo = try value(range[0..i], min, max, names);
                     hi = try value(range[i + 1 ..], min, max, names);
                     if (hi < lo) return error.BadField;
@@ -370,7 +370,7 @@ pub const Rotator = struct {
         var tw: std.Io.Writer = .fixed(&tbuf);
         timefmt.format(&tw, s.date_format, parts) catch {};
         const ext = extname(path);
-        const archive = std.fmt.allocPrintSentinel(gpa, "{s}__{s}{s}{s}", .{
+        const archive = gpa.printSentinel("{s}__{s}{s}{s}", .{
             path[0 .. path.len - ext.len], tw.buffered(), ext, if (s.compress) ".gz" else "",
         }, 0) catch return;
         defer gpa.free(archive);
@@ -394,8 +394,8 @@ pub const Rotator = struct {
 /// Node's path.extname: from the last '.' of the base name, unless the base
 /// name starts with it.
 fn extname(path: []const u8) []const u8 {
-    const base = std.fs.path.basename(path);
-    const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse return "";
+    const base = std.Io.Dir.path.basename(path);
+    const dot = std.mem.findScalarLast(u8, base, '.') orelse return "";
     return if (dot == 0) "" else base[dot..];
 }
 
@@ -473,10 +473,10 @@ const FdWriter = struct {
 /// that sort last, which are the newest with the default dateFormat.
 fn deleteOld(gpa: Allocator, path: []const u8, keep: u32) !void {
     const ext = extname(path);
-    const base = std.fs.path.basename(path);
-    const prefix = try std.fmt.allocPrint(gpa, "{s}__", .{base[0 .. base.len - ext.len]});
+    const base = std.Io.Dir.path.basename(path);
+    const prefix = try gpa.print("{s}__", .{base[0 .. base.len - ext.len]});
     defer gpa.free(prefix);
-    const dir = std.fs.path.dirname(path) orelse ".";
+    const dir = std.Io.Dir.path.dirname(path) orelse ".";
     const dir_z = try sys.dupeZ(gpa, dir);
     defer gpa.free(dir_z);
 
@@ -499,7 +499,7 @@ fn deleteOld(gpa: Allocator, path: []const u8, keep: u32) !void {
         }
     }.gt);
     for (names.items[keep..]) |name| {
-        const full = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0);
+        const full = try a.printSentinel("{s}/{s}", .{ dir, name }, 0);
         if (c.unlink(full.ptr) == 0) dlog("[pm2-logrotate] \"{s}\" has been deleted", .{name});
     }
 }
@@ -513,7 +513,7 @@ extern "c" fn system(command: [*:0]const u8) c_int;
 fn withTz(tz: [:0]const u8, comptime body: fn () anyerror!void) !void {
     const old = c.getenv("TZ");
     var saved: [128]u8 = undefined;
-    const old_z: ?[:0]const u8 = if (old) |o| std.fmt.bufPrintSentinel(&saved, "{s}", .{std.mem.span(o)}, 0) catch null else null;
+    const old_z: ?[:0]const u8 = if (old) |o| std.mem.printSentinel(&saved, "{s}", .{std.mem.span(o)}, 0) catch null else null;
     _ = setenv("TZ", tz.ptr, 1);
     timefmt.initTimezone();
     defer {
@@ -595,13 +595,13 @@ test "settings follow pm2-logrotate's parsing" {
 test "rotation copies, gzips, empties and retains" {
     const gpa = testing.allocator;
     var tmp_buf: [64]u8 = undefined;
-    const dir = try std.fmt.bufPrintSentinel(&tmp_buf, "/tmp/rtz-rotate-test-{d}", .{c.getpid()}, 0);
+    const dir = try std.mem.printSentinel(&tmp_buf, "/tmp/rtz-rotate-test-{d}", .{c.getpid()}, 0);
     try sys.mkdirP(gpa, dir);
-    const rm = try std.fmt.allocPrintSentinel(gpa, "rm -rf {s}", .{dir}, 0);
+    const rm = try gpa.printSentinel("rm -rf {s}", .{dir}, 0);
     defer gpa.free(rm);
     defer _ = system(rm.ptr);
 
-    const log = try std.fmt.allocPrintSentinel(gpa, "{s}/app-out.log", .{dir}, 0);
+    const log = try gpa.printSentinel("{s}/app-out.log", .{dir}, 0);
     defer gpa.free(log);
     var content_buf: std.ArrayList(u8) = .empty;
     defer content_buf.deinit(gpa);
@@ -609,11 +609,11 @@ test "rotation copies, gzips, empties and retains" {
     const content = content_buf.items;
     try sys.writeFileAtomic(gpa, log, content);
     // Copies of another file with a shared prefix must survive retain.
-    const other = try std.fmt.allocPrint(gpa, "{s}/app-out-1__2000-01-01_00-00-00.log", .{dir});
+    const other = try gpa.print("{s}/app-out-1__2000-01-01_00-00-00.log", .{dir});
     defer gpa.free(other);
     try sys.writeFileAtomic(gpa, other, "x");
     for ([_][]const u8{ "2000-01-01_00-00-01.log", "2000-01-01_00-00-02.log.gz" }) |suffix| {
-        const old = try std.fmt.allocPrint(gpa, "{s}/app-out__{s}", .{ dir, suffix });
+        const old = try gpa.print("{s}/app-out__{s}", .{ dir, suffix });
         defer gpa.free(old);
         try sys.writeFileAtomic(gpa, old, "old");
     }
@@ -622,7 +622,7 @@ test "rotation copies, gzips, empties and retains" {
     defer r.arena.deinit();
     r.enabled = true;
     r.settings = .{ .max_size = 1 << 20, .retain = 2, .compress = true, .date_format = "[stamp]" };
-    const gz_path = try std.fmt.allocPrintSentinel(gpa, "{s}/app-out__stamp.log.gz", .{dir}, 0);
+    const gz_path = try gpa.printSentinel("{s}/app-out__stamp.log.gz", .{dir}, 0);
     defer gpa.free(gz_path);
     // Under max_size and not forced: left alone.
     r.rotateFile(gpa, log, false);
@@ -650,7 +650,7 @@ test "rotation copies, gzips, empties and retains" {
         .{ .name = "app-out-1__2000-01-01_00-00-00.log", .there = true },
     };
     for (kept) |k| {
-        const p = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, k.name }, 0);
+        const p = try gpa.printSentinel("{s}/{s}", .{ dir, k.name }, 0);
         defer gpa.free(p);
         try testing.expectEqual(k.there, sys.exists(p));
     }

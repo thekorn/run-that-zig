@@ -116,7 +116,7 @@ pub fn readFileAlloc(gpa: std.mem.Allocator, path: []const u8, max: usize) ![]u8
 /// Writes a file through a temporary sibling and rename(), so readers never
 /// see a half-written dump.
 pub fn writeFileAtomic(gpa: std.mem.Allocator, path: []const u8, data: []const u8) !void {
-    const tmp = try std.fmt.allocPrintSentinel(gpa, "{s}.tmp", .{path}, 0);
+    const tmp = try gpa.printSentinel("{s}.tmp", .{path}, 0);
     defer gpa.free(tmp);
     const dst = try dupeZ(gpa, path);
     defer gpa.free(dst);
@@ -263,7 +263,7 @@ pub fn listenTcp(port: u16) !fd_t {
 /// Names containing a slash are returned as-is when executable.
 pub fn which(gpa: std.mem.Allocator, name: []const u8, path_env: ?[]const u8) !?[]u8 {
     if (name.len == 0) return null;
-    if (std.mem.indexOfScalar(u8, name, '/') != null) {
+    if (std.mem.findScalar(u8, name, '/') != null) {
         const z = try dupeZ(gpa, name);
         defer gpa.free(z);
         return if (isExecutable(z)) try gpa.dupe(u8, name) else null;
@@ -271,7 +271,7 @@ pub fn which(gpa: std.mem.Allocator, name: []const u8, path_env: ?[]const u8) !?
     var it = std.mem.splitScalar(u8, path_env orelse "/usr/local/bin:/usr/bin:/bin", ':');
     while (it.next()) |dir| {
         if (dir.len == 0) continue;
-        const full = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, name }, 0);
+        const full = try gpa.printSentinel("{s}/{s}", .{ dir, name }, 0);
         if (isExecutable(full)) {
             const out = try gpa.dupe(u8, full);
             gpa.free(full);

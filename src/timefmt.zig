@@ -37,7 +37,7 @@ pub fn isoUtc(buf: []u8, epoch_ms: i64) []const u8 {
     const secs: std.c.time_t = @intCast(@divFloor(epoch_ms, 1000));
     var tm: Tm = undefined;
     _ = gmtime_r(&secs, &tm);
-    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
+    return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
         @as(u32, @intCast(tm.tm_year + 1900)),    @as(u32, @intCast(tm.tm_mon + 1)), @as(u32, @intCast(tm.tm_mday)),
         @as(u32, @intCast(tm.tm_hour)),           @as(u32, @intCast(tm.tm_min)),     @as(u32, @intCast(tm.tm_sec)),
         @as(u32, @intCast(@mod(epoch_ms, 1000))),
@@ -71,7 +71,7 @@ pub fn format(w: *std.Io.Writer, pattern: []const u8, p: Parts) std.Io.Writer.Er
     var i: usize = 0;
     outer: while (i < pattern.len) {
         if (pattern[i] == '[') {
-            if (std.mem.indexOfScalarPos(u8, pattern, i + 1, ']')) |end| {
+            if (std.mem.findScalarPos(u8, pattern, i + 1, ']')) |end| {
                 try w.writeAll(pattern[i + 1 .. end]);
                 i = end + 1;
                 continue;

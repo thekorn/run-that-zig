@@ -34,15 +34,15 @@ pub fn detect(a: Allocator, path_env: ?[]const u8) !?Platform {
 pub fn defaultServiceName(a: Allocator, platform: Platform, user: []const u8) ![]const u8 {
     // pm2 names its openrc service plainly "pm2".
     if (platform == .openrc) return a.dupe(u8, "rtz");
-    return std.fmt.allocPrint(a, "{s}{s}", .{ if (platform == .systemd) "rtz-" else "rtz.", user });
+    return a.print("{s}{s}", .{ if (platform == .systemd) "rtz-" else "rtz.", user });
 }
 
 /// Where the script goes. launchd agents live in the user's home.
 pub fn destination(a: Allocator, platform: Platform, o: Options, user_home: []const u8) ![]const u8 {
     return switch (platform) {
-        .systemd => std.fmt.allocPrint(a, "/etc/systemd/system/{s}.service", .{o.service_name}),
-        .launchd => std.fmt.allocPrint(a, "{s}/Library/LaunchAgents/{s}.plist", .{ user_home, o.service_name }),
-        .openrc => std.fmt.allocPrint(a, "/etc/init.d/{s}", .{o.service_name}),
+        .systemd => a.print("/etc/systemd/system/{s}.service", .{o.service_name}),
+        .launchd => a.print("{s}/Library/LaunchAgents/{s}.plist", .{ user_home, o.service_name }),
+        .openrc => a.print("/etc/init.d/{s}", .{o.service_name}),
     };
 }
 
@@ -216,30 +216,30 @@ fn xml(w: *std.Io.Writer, s: []const u8) !void {
 pub fn commands(a: Allocator, platform: Platform, install: bool, o: Options, dest: []const u8) ![]const []const u8 {
     return switch (platform) {
         .systemd => if (install)
-            try a.dupe([]const u8, &.{try std.fmt.allocPrint(a, "systemctl enable {s}", .{o.service_name})})
+            try a.dupe([]const u8, &.{try a.print("systemctl enable {s}", .{o.service_name})})
         else
             try a.dupe([]const u8, &.{
-                try std.fmt.allocPrint(a, "systemctl stop {s}", .{o.service_name}),
-                try std.fmt.allocPrint(a, "systemctl disable {s}", .{o.service_name}),
-                try std.fmt.allocPrint(a, "rm {s}", .{dest}),
+                try a.print("systemctl stop {s}", .{o.service_name}),
+                try a.print("systemctl disable {s}", .{o.service_name}),
+                try a.print("rm {s}", .{dest}),
             }),
         .launchd => if (install)
-            try a.dupe([]const u8, &.{try std.fmt.allocPrint(a, "launchctl load -w '{s}'", .{dest})})
+            try a.dupe([]const u8, &.{try a.print("launchctl load -w '{s}'", .{dest})})
         else
             try a.dupe([]const u8, &.{
-                try std.fmt.allocPrint(a, "launchctl remove {s} || true", .{o.service_name}),
-                try std.fmt.allocPrint(a, "rm '{s}'", .{dest}),
+                try a.print("launchctl remove {s} || true", .{o.service_name}),
+                try a.print("rm '{s}'", .{dest}),
             }),
         .openrc => if (install)
             try a.dupe([]const u8, &.{
-                try std.fmt.allocPrint(a, "chmod +x {s}", .{dest}),
-                try std.fmt.allocPrint(a, "rc-update add {s} default", .{o.service_name}),
+                try a.print("chmod +x {s}", .{dest}),
+                try a.print("rc-update add {s} default", .{o.service_name}),
             })
         else
             try a.dupe([]const u8, &.{
-                try std.fmt.allocPrint(a, "{s} stop", .{dest}),
-                try std.fmt.allocPrint(a, "rc-update delete {s} default", .{o.service_name}),
-                try std.fmt.allocPrint(a, "rm {s}", .{dest}),
+                try a.print("{s} stop", .{dest}),
+                try a.print("rc-update delete {s} default", .{o.service_name}),
+                try a.print("rm {s}", .{dest}),
             }),
     };
 }
@@ -259,8 +259,8 @@ test "openrc script quotes values and runs resurrect as the user" {
         "command_args=\"resurrect\"\n",
         "pidfile=\"${RTZ_HOME}/rtz.pid\"\n",
         "    run_rtz_as_user save\n    run_rtz_as_user kill\n",
-    }) |want| try std.testing.expect(std.mem.indexOf(u8, script, want) != null);
-    try std.testing.expect(std.mem.indexOf(u8, script, "%") == null);
+    }) |want| try std.testing.expect(std.mem.find(u8, script, want) != null);
+    try std.testing.expect(std.mem.find(u8, script, "%") == null);
     try std.testing.expectEqualStrings("/etc/init.d/rtz", try destination(a, .openrc, o, "/home/deploy"));
     const add = try commands(a, .openrc, true, o, "/etc/init.d/rtz");
     try std.testing.expectEqualStrings("rc-update add rtz default", add[1]);
@@ -283,11 +283,11 @@ test "systemd unit runs resurrect with the service's RTZ_HOME" {
         "ExecStop=/usr/local/bin/rtz kill\n",
         "Environment=PATH=/opt/node/bin:/bin:",
         "After=network.target\n",
-    }) |want| try std.testing.expect(std.mem.indexOf(u8, unit, want) != null);
+    }) |want| try std.testing.expect(std.mem.find(u8, unit, want) != null);
     try std.testing.expectEqualStrings("/etc/systemd/system/rtz-deploy.service", try destination(a, .systemd, o, "/home/deploy"));
     var online = o;
     online.wait_ip = true;
-    try std.testing.expect(std.mem.indexOf(u8, try render(a, .systemd, online), "Wants=network-online.target\nAfter=network-online.target\n") != null);
+    try std.testing.expect(std.mem.find(u8, try render(a, .systemd, online), "Wants=network-online.target\nAfter=network-online.target\n") != null);
     const rm = try commands(a, .systemd, false, o, "/etc/systemd/system/rtz-deploy.service");
     try std.testing.expectEqualStrings("systemctl stop rtz-deploy", rm[0]);
     try std.testing.expectEqualStrings("rm /etc/systemd/system/rtz-deploy.service", rm[2]);
@@ -299,8 +299,8 @@ test "launchd plist escapes paths and uses the service name as label" {
     const a = arena.allocator();
     const o: Options = .{ .user = "me", .home = "/Users/me/R&D/.rtz", .rtz = "/opt/rtz", .path_env = "/usr/bin", .service_name = try defaultServiceName(a, .launchd, "me") };
     const plist = try render(a, .launchd, o);
-    try std.testing.expect(std.mem.indexOf(u8, plist, "<key>Label</key>\n    <string>rtz.me</string>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plist, "<string>/Users/me/R&amp;D/.rtz</string>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plist, "<string>/opt/rtz</string>\n      <string>resurrect</string>") != null);
+    try std.testing.expect(std.mem.find(u8, plist, "<key>Label</key>\n    <string>rtz.me</string>") != null);
+    try std.testing.expect(std.mem.find(u8, plist, "<string>/Users/me/R&amp;D/.rtz</string>") != null);
+    try std.testing.expect(std.mem.find(u8, plist, "<string>/opt/rtz</string>\n      <string>resurrect</string>") != null);
     try std.testing.expectEqualStrings("/Users/me/Library/LaunchAgents/rtz.me.plist", try destination(a, .launchd, o, "/Users/me"));
 }

@@ -21,7 +21,7 @@ pub const Failed = error{Reported};
 
 pub fn printErr(comptime fmt: []const u8, args: anytype) Failed {
     var buf: [2048]u8 = undefined;
-    sys.writeAll(2, std.fmt.bufPrint(&buf, "{s}" ++ fmt ++ "\n", .{sys.tag(.err)} ++ args) catch "[RTZ][ERROR]\n");
+    sys.writeAll(2, std.mem.print(&buf, "{s}" ++ fmt ++ "\n", .{sys.tag(.err)} ++ args) catch "[RTZ][ERROR]\n");
     return error.Reported;
 }
 
@@ -54,7 +54,7 @@ pub const Client = struct {
 
     pub fn readMessage(cl: *Client) !?Value {
         while (true) {
-            if (std.mem.indexOfScalar(u8, cl.buf.items, '\n')) |nl| {
+            if (std.mem.findScalar(u8, cl.buf.items, '\n')) |nl| {
                 const ma = cl.msg_a orelse cl.a;
                 const line = try ma.dupe(u8, cl.buf.items[0..nl]);
                 std.mem.copyForwards(u8, cl.buf.items, cl.buf.items[nl + 1 ..]);
@@ -209,7 +209,7 @@ fn parseArgs(a: Allocator, args: []const []const u8) !Parsed {
         var spec: ?Spec = null;
         if (arg[1] == '-') {
             name = arg[2..];
-            if (std.mem.indexOfScalar(u8, name, '=')) |eq| {
+            if (std.mem.findScalar(u8, name, '=')) |eq| {
                 inline_val = name[eq + 1 ..];
                 name = name[0..eq];
             }
@@ -276,7 +276,7 @@ const Out = struct {
 
 fn msg(comptime fmt: []const u8, args: anytype) void {
     var buf: [2048]u8 = undefined;
-    sys.writeAll(1, std.fmt.bufPrint(&buf, "{s}" ++ fmt ++ "\n", .{sys.tag(.msg)} ++ args) catch return);
+    sys.writeAll(1, std.mem.print(&buf, "{s}" ++ fmt ++ "\n", .{sys.tag(.msg)} ++ args) catch return);
 }
 
 pub fn field(v: Value, key: []const u8) Value {
@@ -391,12 +391,12 @@ fn table(w: *std.Io.Writer, header: []const []const u8, rows: []const []const []
 /// pm2's timeSince.
 pub fn since(a: Allocator, ms: i64) ![]const u8 {
     const s = @divFloor(@max(ms, 0), 1000);
-    if (s < 60) return std.fmt.allocPrint(a, "{d}s", .{s});
-    if (s < 3600) return std.fmt.allocPrint(a, "{d}m", .{@divFloor(s, 60)});
-    if (s < 86400) return std.fmt.allocPrint(a, "{d}h", .{@divFloor(s, 3600)});
-    if (s < 86400 * 30) return std.fmt.allocPrint(a, "{d}D", .{@divFloor(s, 86400)});
-    if (s < 86400 * 365) return std.fmt.allocPrint(a, "{d}M", .{@divFloor(s, 86400 * 30)});
-    return std.fmt.allocPrint(a, "{d}Y", .{@divFloor(s, 86400 * 365)});
+    if (s < 60) return a.print("{d}s", .{s});
+    if (s < 3600) return a.print("{d}m", .{@divFloor(s, 60)});
+    if (s < 86400) return a.print("{d}h", .{@divFloor(s, 3600)});
+    if (s < 86400 * 30) return a.print("{d}D", .{@divFloor(s, 86400)});
+    if (s < 86400 * 365) return a.print("{d}M", .{@divFloor(s, 86400 * 30)});
+    return a.print("{d}Y", .{@divFloor(s, 86400 * 365)});
 }
 
 /// pm2's bytesToSize with one decimal.
@@ -406,8 +406,8 @@ fn bytes(a: Allocator, n: i64) ![]const u8 {
     var v: f64 = @floatFromInt(n);
     var u: usize = 0;
     while (v >= 1024 and u + 1 < units.len) : (u += 1) v /= 1024;
-    if (u == 0) return std.fmt.allocPrint(a, "{d}b", .{n});
-    return std.fmt.allocPrint(a, "{d:.1}{s}", .{ v, units[u] });
+    if (u == 0) return a.print("{d}b", .{n});
+    return a.print("{d:.1}{s}", .{ v, units[u] });
 }
 
 fn printList(a: Allocator, out: *Out, list: Value, env: *const std.process.Environ.Map) !void {
@@ -437,11 +437,11 @@ fn printList(a: Allocator, out: *Out, list: Value, env: *const std.process.Envir
             fstr(p, "name"),
             fstr(e, "namespace"),
             if (std.mem.eql(u8, fstr(e, "exec_mode"), "cluster_mode")) try Style.bold_blue.paint(a, color, "cluster") else try Style.inverse_bold.paint(a, color, "fork"),
-            try std.fmt.allocPrint(a, "{d}", .{fint(p, "pid")}),
+            try a.print("{d}", .{fint(p, "pid")}),
             if (online) try since(a, now - fint(e, "pm_uptime")) else "0",
-            try std.fmt.allocPrint(a, "{d}", .{fint(e, "restart_time")}),
+            try a.print("{d}", .{fint(e, "restart_time")}),
             try statusStyle(status).paint(a, color, status),
-            try std.fmt.allocPrint(a, "{d}%", .{@round(cpu_f)}),
+            try a.print("{d}%", .{@round(cpu_f)}),
             try bytes(a, fint(monit, "memory")),
             try Style.bold.paint(a, color, user),
             if (field(e, "watching") == .bool and field(e, "watching").bool) try Style.bold_green.paint(a, color, "enabled") else try Style.gray.paint(a, color, "disabled"),
@@ -480,7 +480,7 @@ fn printDescribe(a: Allocator, out: *Out, list: Value) !void {
         if (cron.len > 0) try rows.append(a, &.{ "cron restart", cron });
         try rows.appendSlice(a, &.{
             &.{ "uptime", if (online) try since(a, now - fint(e, "pm_uptime")) else "0" },
-            &.{ "pid", try std.fmt.allocPrint(a, "{d}", .{fint(p, "pid")}) },
+            &.{ "pid", try a.print("{d}", .{fint(p, "pid")}) },
             &.{ "script path", fstr(e, "pm_exec_path") },
             &.{ "script args", args_text },
             &.{ "error log path", fstr(e, "pm_err_log_path") },
@@ -488,11 +488,11 @@ fn printDescribe(a: Allocator, out: *Out, list: Value) !void {
             &.{ "pid path", fstr(e, "pm_pid_path") },
             &.{ "interpreter", fstr(e, "exec_interpreter") },
             &.{ "interpreter args", nargs_text },
-            &.{ "script id", try std.fmt.allocPrint(a, "{d}", .{fint(p, "pm_id")}) },
+            &.{ "script id", try a.print("{d}", .{fint(p, "pm_id")}) },
             &.{ "exec cwd", fstr(e, "pm_cwd") },
             &.{ "exec mode", fstr(e, "exec_mode") },
             &.{ "watch & reload", if (watching) try Style.bold_green.paint(a, color, "✔") else "✘" },
-            &.{ "unstable restarts", try std.fmt.allocPrint(a, "{d}", .{fint(e, "unstable_restarts")}) },
+            &.{ "unstable restarts", try a.print("{d}", .{fint(e, "unstable_restarts")}) },
             &.{ "created at", if (fint(e, "created_at") > 0) try a.dupe(u8, timefmt.isoUtc(&tb, fint(e, "created_at"))) else "N/A" },
         });
         try table(out.w(), &.{}, rows.items, color);
@@ -944,7 +944,7 @@ fn cmdStartup(x: Ctx, install: bool) !void {
     const exe = try sys.selfExe(&exe_buf);
     const user = x.p.str("@user") orelse x.env.get("USER") orelse x.env.get("LOGNAME") orelse return printErr("cannot tell the user; pass -u <user>", .{});
     const user_home = x.env.get("HOME") orelse "/";
-    const exe_dir = std.fs.path.dirname(exe) orelse "/";
+    const exe_dir = std.Io.Dir.path.dirname(exe) orelse "/";
 
     // systemd and openrc scripts live in /etc: print the command to rerun
     // with sudo, as pm2.
@@ -961,9 +961,9 @@ fn cmdStartup(x: Ctx, install: bool) !void {
     const o: startup.Options = .{
         .user = user,
         // --hp names the user's home; the service uses its .rtz, as pm2's .pm2.
-        .home = if (x.p.str("@hp")) |hp| try std.fs.path.resolve(a, &.{ x.cwd, hp, ".rtz" }) else x.home.root,
+        .home = if (x.p.str("@hp")) |hp| try std.Io.Dir.path.resolveAlloc(a, &.{ x.cwd, hp, ".rtz" }) else x.home.root,
         .rtz = exe,
-        .path_env = if (path_env) |p| (if (std.mem.indexOf(u8, p, exe_dir) != null) p else try std.fmt.allocPrint(a, "{s}:{s}", .{ p, exe_dir })) else exe_dir,
+        .path_env = if (path_env) |p| (if (std.mem.find(u8, p, exe_dir) != null) p else try a.print("{s}:{s}", .{ p, exe_dir })) else exe_dir,
         .service_name = x.p.str("@service_name") orelse try startup.defaultServiceName(a, platform, user),
         .wait_ip = x.p.has("@wait_ip"),
     };
@@ -976,7 +976,7 @@ fn cmdStartup(x: Ctx, install: bool) !void {
         for (cmds) |cmd| try x.out.w().print("  {s}\n", .{cmd});
         x.out.flush();
         msg("Writing init configuration in {s}", .{dest});
-        if (std.fs.path.dirname(dest)) |dir| sys.mkdirP(a, dir) catch {};
+        if (std.Io.Dir.path.dirname(dest)) |dir| sys.mkdirP(a, dir) catch {};
         sys.writeFileAtomic(a, dest, template) catch return printErr("Failure when trying to write startup script {s}", .{dest});
         msg("Making script booting at startup...", .{});
     }
@@ -1044,7 +1044,7 @@ fn cmdStart(x: Ctx) !void {
     if (pos.len == 0) {
         // pm2 falls back to ecosystem.config.js in the current directory.
         for ([_][]const u8{ "ecosystem.config.js", "ecosystem.config.cjs", "ecosystem.json", "ecosystem.yml", "ecosystem.yaml" }) |f| {
-            const full = try std.fs.path.join(x.a, &.{ x.cwd, f });
+            const full = try std.Io.Dir.path.join(x.a, &.{ x.cwd, f });
             if (sys.exists(try sys.dupeZ(x.a, full))) return startConfig(x, f, "start");
         }
         return printErr("missing required argument 'name|namespace|file|ecosystem|id'", .{});
@@ -1056,7 +1056,7 @@ fn cmdStart(x: Ctx) !void {
             continue;
         }
         const list = try cl.call("list", .{});
-        const looks_like_script = std.mem.indexOfScalar(u8, target, '/') != null or std.fs.path.extension(target).len > 0;
+        const looks_like_script = std.mem.findScalar(u8, target, '/') != null or std.Io.Dir.path.extension(target).len > 0;
         if (isNumber(target) or (!looks_like_script and existsTarget(list, target))) {
             const res = try cl.call("restart", .{ .target = target, .watch = x.p.has("watch") });
             reportIds("restartProcessId", target, res);
@@ -1072,7 +1072,7 @@ fn cmdStart(x: Ctx) !void {
         if (managed) |p| {
             const status = fstr(field(p, "pm2_env"), "status");
             if (std.mem.eql(u8, status, "stopped") or std.mem.eql(u8, status, "stopping") or std.mem.eql(u8, status, "errored")) {
-                const res = try cl.call("restart", .{ .target = try std.fmt.allocPrint(x.a, "{d}", .{fint(p, "pm_id")}), .watch = x.p.has("watch") });
+                const res = try cl.call("restart", .{ .target = try x.a.print("{d}", .{fint(p, "pm_id")}), .watch = x.p.has("watch") });
                 reportIds("restartProcessId", cfg.name, res);
                 msg("Process successfully started", .{});
                 continue;
@@ -1236,7 +1236,7 @@ fn cmdLogs(x: Ctx) !void {
     while (try cl.readMessage()) |ev| {
         if (!std.mem.eql(u8, fstr(ev, "event"), "log")) continue;
         const id = fint(ev, "pm_id");
-        if (!std.mem.eql(u8, target, "all") and std.mem.indexOfScalar(i64, ids.items, id) == null) continue;
+        if (!std.mem.eql(u8, target, "all") and std.mem.findScalar(i64, ids.items, id) == null) continue;
         const is_err = std.mem.eql(u8, fstr(ev, "stream"), "err");
         if ((is_err and !want_err) or (!is_err and !want_out)) continue;
         partial.clearRetainingCapacity();
