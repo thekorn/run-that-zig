@@ -391,6 +391,14 @@ check "logs --highlight marks the first match" "1" sh -c "grep -c \"hello from \
 rtz flush eco-a >/dev/null
 check "flush empties the log files" "0" sh -c "cat \"$RTZ_HOME/logs/eco-a-out.log\" \"$RTZ_HOME/logs/eco-a-error.log\" | wc -c"
 
+# --- colors, as pm2 prints them ----------------------------------------------
+check "ls has no colors when NO_COLOR is set" "0" sh -c "NO_COLOR=1 \"$RTZ\" ls | grep -c \$(printf '\\033')"
+check "ls colors an online status green bold" "yes" sh -c "env -u NO_COLOR FORCE_COLOR=1 \"$RTZ\" ls | grep -q \"\$(printf '\\033')\\[1m\$(printf '\\033')\\[32monline\" && echo yes"
+check "colors do not change the table layout" "$("$RTZ" ls | head -3)" sh -c "env -u NO_COLOR FORCE_COLOR=1 \"$RTZ\" ls | sed 's/\\x1b\\[[0-9;]*m//g' | head -3"
+rtz restart eco-a >/dev/null
+for _ in $(seq 30); do [[ -s "$RTZ_HOME/logs/eco-a-out.log" ]] && break; sleep 0.1; done
+check "logs prefixes stdout green" "yes" sh -c "env -u NO_COLOR FORCE_COLOR=1 \"$RTZ\" logs eco-a --nostream --lines 1 --out | grep -q \"\$(printf '\\033')\\[32m[0-9]*|eco-a\" && echo yes"
+
 # --- log rotation (built-in pm2-logrotate) ---------------------------------
 cat > counter.sh <<'EOF'
 #!/bin/bash

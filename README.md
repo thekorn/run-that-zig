@@ -89,6 +89,10 @@ streamed lines only, not to the tail printed first, and not with `--raw`;
 `--highlight` also works with `--format`. Colors follow `NO_COLOR`,
 `FORCE_COLOR` and whether stdout is a terminal.
 
+`rtz ls` and `rtz logs` use pm2's colors under the same rule: grey table
+borders, cyan headers and ids, green, blue or red statuses, and green
+(stdout) or red (stderr) `id|name |` prefixes in logs.
+
 As in pm2's fork mode, an app's stdin is a pipe the daemon keeps open, so an
 app reading stdin waits for input instead of seeing end of file.
 `rtz send <pm_id> <line>` writes a line to it, and `rtz attach <pm_id>

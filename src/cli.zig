@@ -291,12 +291,55 @@ fn fint(v: Value, key: []const u8) i64 {
     };
 }
 
+/// Codepoints shown, not counting ANSI color sequences.
 fn displayWidth(s: []const u8) usize {
-    return std.unicode.utf8CountCodepoints(s) catch s.len;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == 0x1b and i + 1 < s.len and s[i + 1] == '[') {
+            i += 2;
+            while (i < s.len and !std.ascii.isAlphabetic(s[i])) i += 1;
+            i += 1;
+            continue;
+        }
+        if (s[i] & 0xc0 != 0x80) n += 1;
+        i += 1;
+    }
+    return n;
+}
+
+/// ANSI styles with the codes ansis (pm2's chalk) emits.
+const Style = struct {
+    open: []const u8,
+    close: []const u8,
+
+    const bold: Style = .{ .open = "\x1b[1m", .close = "\x1b[22m" };
+    const gray: Style = .{ .open = "\x1b[90m", .close = "\x1b[39m" };
+    const green: Style = .{ .open = "\x1b[32m", .close = "\x1b[39m" };
+    const red: Style = .{ .open = "\x1b[31m", .close = "\x1b[39m" };
+    const bold_gray: Style = .{ .open = "\x1b[1m\x1b[90m", .close = "\x1b[39m\x1b[22m" };
+    const bold_cyan: Style = .{ .open = "\x1b[1m\x1b[36m", .close = "\x1b[39m\x1b[22m" };
+    const bold_green: Style = .{ .open = "\x1b[1m\x1b[32m", .close = "\x1b[39m\x1b[22m" };
+    const bold_red: Style = .{ .open = "\x1b[1m\x1b[31m", .close = "\x1b[39m\x1b[22m" };
+    const bold_blue: Style = .{ .open = "\x1b[1m\x1b[34m", .close = "\x1b[39m\x1b[22m" };
+    const inverse_bold: Style = .{ .open = "\x1b[7m\x1b[1m", .close = "\x1b[22m\x1b[27m" };
+
+    /// `s` wrapped in the style when colors are on.
+    fn paint(st: Style, a: Allocator, on: bool, s: []const u8) ![]const u8 {
+        return if (on) a.print("{s}{s}{s}", .{ st.open, s, st.close }) else s;
+    }
+};
+
+/// pm2's UxHelpers.colorStatus.
+fn statusStyle(status: []const u8) Style {
+    if (std.mem.eql(u8, status, "online")) return .bold_green;
+    if (std.mem.eql(u8, status, "launching")) return .bold_blue;
+    return .bold_red;
 }
 
 /// Draws a pm2-style box table. `header` may be empty for key/value tables.
-fn table(w: *std.Io.Writer, header: []const []const u8, rows: []const []const []const u8) !void {
+fn table(w: *std.Io.Writer, header: []const []const u8, rows: []const []const []const u8, color: bool) !void {
+    const g: Style = if (color) .gray else .{ .open = "", .close = "" };
     const ncols = if (header.len > 0) header.len else rows[0].len;
     var widths: [16]usize = @splat(0);
     for (header, 0..) |h, i| widths[i] = displayWidth(h);
@@ -304,33 +347,35 @@ fn table(w: *std.Io.Writer, header: []const []const u8, rows: []const []const []
         widths[i] = @max(widths[i], displayWidth(cell));
     };
     const rule = struct {
-        fn f(wr: *std.Io.Writer, wd: []const usize, l: []const u8, m: []const u8, r: []const u8) !void {
+        fn f(wr: *std.Io.Writer, st: Style, wd: []const usize, l: []const u8, m: []const u8, r: []const u8) !void {
+            try wr.writeAll(st.open);
             try wr.writeAll(l);
             for (wd, 0..) |n, i| {
                 if (i > 0) try wr.writeAll(m);
                 for (0..n + 2) |_| try wr.writeAll("─");
             }
             try wr.writeAll(r);
+            try wr.writeAll(st.close);
             try wr.writeAll("\n");
         }
     }.f;
     const line = struct {
-        fn f(wr: *std.Io.Writer, wd: []const usize, cells: []const []const u8) !void {
+        fn f(wr: *std.Io.Writer, st: Style, cell_st: Style, wd: []const usize, cells: []const []const u8) !void {
             for (cells, 0..) |cell, i| {
-                try wr.writeAll("│ ");
-                try wr.writeAll(cell);
+                try wr.print("{s}│{s} {s}{s}{s}", .{ st.open, st.close, cell_st.open, cell, cell_st.close });
                 for (0..wd[i] - displayWidth(cell) + 1) |_| try wr.writeByte(' ');
             }
-            try wr.writeAll("│\n");
+            try wr.print("{s}│{s}\n", .{ st.open, st.close });
         }
     }.f;
-    try rule(w, widths[0..ncols], "┌", "┬", "┐");
+    const plain: Style = .{ .open = "", .close = "" };
+    try rule(w, g, widths[0..ncols], "┌", "┬", "┐");
     if (header.len > 0) {
-        try line(w, widths[0..ncols], header);
-        try rule(w, widths[0..ncols], "├", "┼", "┤");
+        try line(w, g, if (color) .bold_cyan else plain, widths[0..ncols], header);
+        try rule(w, g, widths[0..ncols], "├", "┼", "┤");
     }
-    for (rows) |row| try line(w, widths[0..ncols], row);
-    try rule(w, widths[0..ncols], "└", "┴", "┘");
+    for (rows) |row| try line(w, g, plain, widths[0..ncols], row);
+    try rule(w, g, widths[0..ncols], "└", "┴", "┘");
 }
 
 /// pm2's timeSince.
@@ -364,6 +409,7 @@ fn printList(a: Allocator, out: *Out, list: Value, env: *const std.process.Envir
     }
     const now = sys.realtimeMs();
     const user = env.get("USER") orelse "N/A";
+    const color = useColor(env);
     var rows: std.ArrayList([]const []const u8) = .empty;
     for (items) |p| {
         const e = field(p, "pm2_env");
@@ -377,22 +423,22 @@ fn printList(a: Allocator, out: *Out, list: Value, env: *const std.process.Envir
             else => 0,
         };
         const row = try a.dupe([]const u8, &.{
-            try std.fmt.allocPrint(a, "{d}", .{fint(p, "pm_id")}),
+            try Style.bold_cyan.paint(a, color, try a.print("{d}", .{fint(p, "pm_id")})),
             fstr(p, "name"),
             fstr(e, "namespace"),
-            if (std.mem.eql(u8, fstr(e, "exec_mode"), "cluster_mode")) "cluster" else "fork",
+            if (std.mem.eql(u8, fstr(e, "exec_mode"), "cluster_mode")) try Style.bold_blue.paint(a, color, "cluster") else try Style.inverse_bold.paint(a, color, "fork"),
             try std.fmt.allocPrint(a, "{d}", .{fint(p, "pid")}),
             if (online) try since(a, now - fint(e, "pm_uptime")) else "0",
             try std.fmt.allocPrint(a, "{d}", .{fint(e, "restart_time")}),
-            status,
+            try statusStyle(status).paint(a, color, status),
             try std.fmt.allocPrint(a, "{d}%", .{@round(cpu_f)}),
             try bytes(a, fint(monit, "memory")),
-            user,
-            if (field(e, "watching") == .bool and field(e, "watching").bool) "enabled" else "disabled",
+            try Style.bold.paint(a, color, user),
+            if (field(e, "watching") == .bool and field(e, "watching").bool) try Style.bold_green.paint(a, color, "enabled") else try Style.gray.paint(a, color, "disabled"),
         });
         try rows.append(a, row);
     }
-    try table(out.w(), &header, rows.items);
+    try table(out.w(), &header, rows.items, color);
 }
 
 fn printDescribe(a: Allocator, out: *Out, list: Value) !void {
@@ -429,7 +475,7 @@ fn printDescribe(a: Allocator, out: *Out, list: Value) !void {
             &.{ "unstable restarts", try std.fmt.allocPrint(a, "{d}", .{fint(e, "unstable_restarts")}) },
             &.{ "created at", if (fint(e, "created_at") > 0) try a.dupe(u8, timefmt.isoUtc(&tb, fint(e, "created_at"))) else "N/A" },
         };
-        try table(out.w(), &.{}, &rows);
+        try table(out.w(), &.{}, &rows, false);
     }
 }
 
@@ -1136,18 +1182,20 @@ fn cmdLogs(x: Ctx) !void {
     var name_w: usize = 0;
     for (procs.array.items) |p| name_w = @max(name_w, fstr(p, "name").len);
     if (!raw and lines > 0) {
-        try x.out.w().print("[TAILING] Tailing last {d} lines for [{s}] process{s} (change the value with --lines option)\n", .{ lines, target, if (std.mem.eql(u8, target, "all")) "es" else "" });
+        const head = try x.a.print("[TAILING] Tailing last {d} lines for [{s}] process{s} (change the value with --lines option)", .{ lines, target, if (std.mem.eql(u8, target, "all")) "es" else "" });
+        try x.out.w().print("{s}\n", .{try Style.bold_gray.paint(x.a, hl.color, head)});
     }
     for (procs.array.items) |p| {
         const e = field(p, "pm2_env");
         for ([_]struct { bool, []const u8 }{ .{ want_out, "pm_out_log_path" }, .{ want_err, "pm_err_log_path" } }) |s| {
             if (!s[0] or lines == 0) continue;
             const path = fstr(e, s[1]);
-            if (!raw) try x.out.w().print("{s} last {d} lines:\n", .{ path, lines });
+            if (!raw) try x.out.w().print("{s}\n", .{try Style.gray.paint(x.a, hl.color, try x.a.print("{s} last {d} lines:", .{ path, lines }))});
             const text = try tail(x.a, path, lines);
             if (text.len == 0) continue;
             var it = std.mem.splitScalar(u8, text, '\n');
-            while (it.next()) |line| try writeLogLine(x.out.w(), raw, fint(p, "pm_id"), fstr(p, "name"), name_w, line, .{});
+            const is_err = std.mem.eql(u8, s[1], "pm_err_log_path");
+            while (it.next()) |line| try writeLogLine(x.out.w(), raw, fint(p, "pm_id"), fstr(p, "name"), name_w, line, .{ .color = hl.color }, is_err);
         }
     }
     x.out.flush();
@@ -1175,7 +1223,7 @@ fn cmdLogs(x: Ctx) !void {
                 try timefmt.format(w, ts, timefmt.localParts(sys.realtimeMs()));
                 try w.writeAll(if (hl.color) "\x1b[39m\x1b[22m " else " ");
             };
-            try writeLogLine(x.out.w(), raw, id, fstr(ev, "name"), @max(name_w, fstr(ev, "name").len), line, if (raw) .{} else hl);
+            try writeLogLine(x.out.w(), raw, id, fstr(ev, "name"), @max(name_w, fstr(ev, "name").len), line, if (raw) .{} else hl, is_err);
         }
         x.out.flush();
     }
@@ -1270,11 +1318,14 @@ fn useColor(env: *const std.process.Environ.Map) bool {
     return c.isatty(1) != 0;
 }
 
-fn writeLogLine(w: *std.Io.Writer, raw: bool, id: i64, name: []const u8, name_w: usize, line: []const u8, hl: Highlight) !void {
+/// `hl.color` also colors the prefix, green for stdout and red for stderr,
+/// as pm2 does; `hl.text` set to null highlights nothing.
+fn writeLogLine(w: *std.Io.Writer, raw: bool, id: i64, name: []const u8, name_w: usize, line: []const u8, hl: Highlight, is_err: bool) !void {
     if (!raw) {
-        try w.print("{d}|{s}", .{ id, name });
+        const st: Style = if (!hl.color) .{ .open = "", .close = "" } else if (is_err) .red else .green;
+        try w.print("{s}{d}|{s}", .{ st.open, id, name });
         for (name.len..name_w) |_| try w.writeByte(' ');
-        try w.writeAll(" | ");
+        try w.print(" | {s}", .{st.close});
     }
     try hl.write(w, line);
     try w.writeByte('\n');
