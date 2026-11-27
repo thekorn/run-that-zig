@@ -378,6 +378,16 @@ check "logs --json prints pm2's log objects" "out eco-a true" sh -c "jq -r 'sele
 check "logs --json reports process events" "1" sh -c "jq -r 'select(.type==\"process_event\" and .status==\"online\" and .app_name==\"eco-a\") | .status' json.txt | wc -l | tr -d ' '"
 check "logs --format prints key=value lines" "1" sh -c "grep -cE '^timestamp=[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9:]{8}[+-][0-9]{4} app=eco-a id=[0-9]+ type=out message=hello from eco-a' format.txt"
 check "logs --format --out leaves out stderr" "0" sh -c "grep -c 'type=error' format.txt"
+rtz logs eco-a --lines 0 --timestamp "HH:mm [ts]" > ts.txt 2>&1 &
+ts_pid=$!
+env -u NO_COLOR FORCE_COLOR=1 "$RTZ" logs eco-a --lines 0 --highlight eco-a > hl.txt 2>&1 &
+hl_pid=$!
+sleep 0.5
+rtz restart eco-a >/dev/null
+sleep 0.7
+kill $ts_pid $hl_pid 2>/dev/null; wait $ts_pid $hl_pid 2>/dev/null
+check "logs --timestamp <format> stamps streamed lines" "1" sh -c "grep -cE '^[0-9]{2}:[0-9]{2} ts [0-9]+\\|eco-a +\\| hello from eco-a' ts.txt"
+check "logs --highlight marks the first match" "1" sh -c "grep -c \"hello from \$(printf '\\033')\\[100meco-a\$(printf '\\033')\\[49m\" hl.txt"
 rtz flush eco-a >/dev/null
 check "flush empties the log files" "0" sh -c "cat \"$RTZ_HOME/logs/eco-a-out.log\" \"$RTZ_HOME/logs/eco-a-error.log\" | wc -c"
 

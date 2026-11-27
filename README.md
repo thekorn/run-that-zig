@@ -82,6 +82,12 @@ line number.
 status change, and `--format` prints
 `timestamp=YYYY-MM-DD-HH:mm:ssZZ app=<name> id=<id> type=out|error message=<line>`.
 `--nostream` takes precedence over both.
+`--timestamp [format]` puts the local time (default `YYYY-MM-DD-HH:mm:ss`, a
+dayjs pattern) before each streamed line, and `--highlight <text>` marks the
+first match in each line with a grey background. As in pm2, both apply to
+streamed lines only, not to the tail printed first, and not with `--raw`;
+`--highlight` also works with `--format`. Colors follow `NO_COLOR`,
+`FORCE_COLOR` and whether stdout is a terminal.
 
 As in pm2's fork mode, an app's stdin is a pipe the daemon keeps open, so an
 app reading stdin waits for input instead of seeing end of file.

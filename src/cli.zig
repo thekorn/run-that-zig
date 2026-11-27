@@ -109,7 +109,9 @@ fn spawnDaemon(a: Allocator, home: paths.Home) !void {
 // ---------------------------------------------------------------- options
 
 /// `optional` is a flag that also takes an inline value: `--watch=src,lib`.
-const Kind = enum { string, flag, negate, optional };
+/// optional takes a value only as --opt=value; optional_next also takes the
+/// next argument unless it is an option, as commander's `[value]` does.
+const Kind = enum { string, flag, negate, optional, optional_next };
 const Spec = struct { long: []const u8, short: ?u8 = null, key: []const u8, kind: Kind = .string };
 
 /// pm2 CLI options, mapped to ecosystem keys.
@@ -159,6 +161,8 @@ const specs = [_]Spec{
     .{ .long = "nostream", .key = "@nostream", .kind = .flag },
     .{ .long = "json", .key = "@json", .kind = .flag },
     .{ .long = "format", .key = "@format", .kind = .flag },
+    .{ .long = "timestamp", .key = "@timestamp", .kind = .optional_next },
+    .{ .long = "highlight", .key = "@highlight", .kind = .optional_next },
     .{ .long = "out", .key = "@out", .kind = .flag },
     .{ .long = "err", .key = "@err", .kind = .flag },
     .{ .long = "silent", .short = 's', .key = "@silent", .kind = .flag },
@@ -217,6 +221,12 @@ fn parseArgs(a: Allocator, args: []const []const u8) !Parsed {
             .flag => try p.opts.put(a, s.key, .{ .bool = true }),
             .negate => try p.opts.put(a, s.key, .{ .bool = false }),
             .optional => try p.opts.put(a, s.key, if (inline_val) |v| .{ .string = v } else .{ .bool = true }),
+            .optional_next => if (inline_val) |v| {
+                try p.opts.put(a, s.key, .{ .string = v });
+            } else if (i + 1 < args.len and args[i + 1].len > 0 and args[i + 1][0] != '-') {
+                i += 1;
+                try p.opts.put(a, s.key, .{ .string = args[i] });
+            } else try p.opts.put(a, s.key, .{ .bool = true }),
             .string => {
                 const val = inline_val orelse blk: {
                     i += 1;
@@ -455,6 +465,7 @@ const usage =
     \\  jlist|prettylist                   list processes as JSON
     \\  describe|desc|show|info <target>   show one process
     \\  logs [target] [--lines N] [--raw] [--nostream] [--out|--err] [--json|--format]
+    \\                                     [--timestamp [format]] [--highlight <text>]
     \\  flush [target]                     empty log files
     \\  reloadLogs                         reopen log files
     \\  save|dump                          save the process list
@@ -1109,9 +1120,16 @@ fn cmdLogs(x: Ctx) !void {
     const raw = x.p.has("@raw");
     const want_out = !x.p.has("@err");
     const want_err = !x.p.has("@out");
+    // As pm2, both only apply to streamed lines.
+    const timestamp: ?[]const u8 = if (x.p.opts.get("@timestamp")) |v| switch (v) {
+        .string => |s| s,
+        .bool => |b| if (b) "YYYY-MM-DD-HH:mm:ss" else null,
+        else => null,
+    } else null;
+    const hl: Highlight = .{ .text = x.p.str("@highlight"), .color = useColor(x.env) };
     // As pm2: --nostream wins, and --json/--format only stream new output.
     if (!x.p.has("@nostream") and (x.p.has("@json") or x.p.has("@format")))
-        return streamStructured(x, target, x.p.has("@json"), want_out, want_err);
+        return streamStructured(x, target, x.p.has("@json"), want_out, want_err, hl);
     var cl = try x.client();
     const procs = if (std.mem.eql(u8, target, "all")) try cl.call("list", .{}) else try cl.call("describe", .{ .target = target });
 
@@ -1129,7 +1147,7 @@ fn cmdLogs(x: Ctx) !void {
             const text = try tail(x.a, path, lines);
             if (text.len == 0) continue;
             var it = std.mem.splitScalar(u8, text, '\n');
-            while (it.next()) |line| try writeLogLine(x.out.w(), raw, fint(p, "pm_id"), fstr(p, "name"), name_w, line);
+            while (it.next()) |line| try writeLogLine(x.out.w(), raw, fint(p, "pm_id"), fstr(p, "name"), name_w, line, .{});
         }
     }
     x.out.flush();
@@ -1150,14 +1168,22 @@ fn cmdLogs(x: Ctx) !void {
         var data = partial.items;
         if (data.len > 0 and data[data.len - 1] == '\n') data = data[0 .. data.len - 1];
         var it = std.mem.splitScalar(u8, data, '\n');
-        while (it.next()) |line| try writeLogLine(x.out.w(), raw, id, fstr(ev, "name"), @max(name_w, fstr(ev, "name").len), line);
+        while (it.next()) |line| {
+            if (!raw) if (timestamp) |ts| {
+                const w = x.out.w();
+                if (hl.color) try w.writeAll("\x1b[2m\x1b[90m");
+                try timefmt.format(w, ts, timefmt.localParts(sys.realtimeMs()));
+                try w.writeAll(if (hl.color) "\x1b[39m\x1b[22m " else " ");
+            };
+            try writeLogLine(x.out.w(), raw, id, fstr(ev, "name"), @max(name_w, fstr(ev, "name").len), line, if (raw) .{} else hl);
+        }
         x.out.flush();
     }
 }
 
 /// pm2's Log.jsonStream and Log.formatStream. Apps match by name or pm_id
 /// when each event arrives, so apps started later are included.
-fn streamStructured(x: Ctx, target: []const u8, json: bool, want_out: bool, want_err: bool) !void {
+fn streamStructured(x: Ctx, target: []const u8, json: bool, want_out: bool, want_err: bool, hl: Highlight) !void {
     var cl = try x.client();
     _ = try cl.call("subscribe", .{});
     const w = x.out.w();
@@ -1214,20 +1240,43 @@ fn streamStructured(x: Ctx, target: []const u8, json: bool, want_out: bool, want
                 if (line.len == 0) continue;
                 try w.writeAll("timestamp=");
                 try timefmt.format(w, "YYYY-MM-DD-HH:mm:ssZZ", timefmt.localParts(at));
-                try w.print(" app={s} id={d} type={s} message={s}\n", .{ name, id, if (is_err) "error" else "out", line });
+                try w.print(" app={s} id={d} type={s} message=", .{ name, id, if (is_err) "error" else "out" });
+                try hl.write(w, line);
+                try w.writeByte('\n');
             }
         }
         x.out.flush();
     }
 }
 
-fn writeLogLine(w: *std.Io.Writer, raw: bool, id: i64, name: []const u8, name_w: usize, line: []const u8) !void {
+/// pm2's --highlight: the first occurrence gets a bright black background
+/// (ansis' bgBlackBright), only when colors are on, as ansis decides.
+const Highlight = struct {
+    text: ?[]const u8 = null,
+    color: bool = false,
+
+    fn write(hl: Highlight, w: *std.Io.Writer, line: []const u8) !void {
+        const t = hl.text orelse return w.writeAll(line);
+        const i = (if (hl.color and t.len > 0) std.mem.find(u8, line, t) else null) orelse return w.writeAll(line);
+        try w.print("{s}\x1b[100m{s}\x1b[49m{s}", .{ line[0..i], t, line[i + t.len ..] });
+    }
+};
+
+/// Colors as ansis turns them on: NO_COLOR disables, FORCE_COLOR (other
+/// than 0) enables, otherwise only on a terminal.
+fn useColor(env: *const std.process.Environ.Map) bool {
+    if (env.get("NO_COLOR")) |v| if (v.len > 0) return false;
+    if (env.get("FORCE_COLOR")) |v| return !std.mem.eql(u8, v, "0") and !std.mem.eql(u8, v, "false");
+    return c.isatty(1) != 0;
+}
+
+fn writeLogLine(w: *std.Io.Writer, raw: bool, id: i64, name: []const u8, name_w: usize, line: []const u8, hl: Highlight) !void {
     if (!raw) {
         try w.print("{d}|{s}", .{ id, name });
         for (name.len..name_w) |_| try w.writeByte(' ');
         try w.writeAll(" | ");
     }
-    try w.writeAll(line);
+    try hl.write(w, line);
     try w.writeByte('\n');
 }
 
