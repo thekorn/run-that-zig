@@ -54,7 +54,8 @@ rtz start examples/ecosystem.yml --env production
 Supported commands: `start`, `stop`, `restart`, `reload`, `delete`, `list`
 (`ls`, `l`, `ps`, `status`), `jlist`, `prettylist`, `describe`, `logs`,
 `flush`, `reloadLogs`, `save`, `resurrect`, `reset`, `sendSignal`, `pid`,
-`scale`, `startup`, `unstartup`, `ping`, `kill`, and the module commands
+`scale`, `startup`, `unstartup`, `ping`, `kill`, `startOrRestart`,
+`startOrReload`, `startOrGracefulReload`, `cleardump`, `id`, `env`, `update`, and the module commands
 `install`, `uninstall`, `set`, `unset`, `get`, `conf`, `config`. Run `rtz help` for the start options.
 
 Targets work as in pm2: an id, a name, a namespace, `all`, or a config file.

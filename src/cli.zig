@@ -446,6 +446,8 @@ const usage =
     \\Commands (as in pm2):
     \\  start <script|config|name|id...>   start an app, or restart an existing one
     \\  stop|restart|reload|delete <target...>
+    \\  startOrRestart|startOrReload|startOrGracefulReload <config>
+    \\                                     start a config's new apps, restart or reload the rest
     \\                                     target: id, name, namespace, all, or a config file
     \\  list|ls|l|ps|status                list processes
     \\  jlist|prettylist                   list processes as JSON
@@ -455,10 +457,14 @@ const usage =
     \\  reloadLogs                         reopen log files
     \\  save|dump                          save the process list
     \\  resurrect                          start the saved process list
+    \\  cleardump                          empty the saved process list
+    \\  update                             save, restart the daemon (after upgrading rtz), resurrect
     \\  scale <name> <N|+N|-N>             set, add or remove instances
     \\  reset <target>                     reset restart counters
     \\  sendSignal <signal> <target>       send a signal to processes
     \\  pid [name]                         print pids
+    \\  id <name>                          print the pm_ids of an app
+    \\  env <id>                           print a process's environment
     \\  startup [systemd|openrc|launchd]   run `rtz resurrect` at boot
     \\  unstartup [systemd|openrc|launchd] remove the boot script
     \\  ping                               ping the daemon, starting it if needed
@@ -566,6 +572,49 @@ pub fn run(a: Allocator, argv: []const []const u8, env: *const std.process.Envir
         _ = try cl.call("resurrect", .{});
         return printList(a, &out, try cl.call("list", .{}), env);
     }
+    if (eq(u8, cmd, "startOrRestart") or eq(u8, cmd, "startOrReload") or eq(u8, cmd, "startOrGracefulReload")) {
+        if (pos.len == 0) return printErr("missing required argument 'json'", .{});
+        return startConfig(x, pos[0], cmd);
+    }
+    if (eq(u8, cmd, "cleardump")) {
+        try sys.writeFileAtomic(a, home.dump, "[]");
+        msg("Successfully created {s}", .{home.dump});
+        return;
+    }
+    if (eq(u8, cmd, "update")) {
+        msg("Be sure to have the latest version of rtz installed before doing this procedure.", .{});
+        if (try connect(a, home, false)) |running| {
+            var cl = running;
+            _ = try cl.call("save", .{});
+            _ = try cl.call("kill", .{});
+            while (try cl.readMessage()) |_| {}
+        }
+        var cl = try x.client();
+        if (sys.exists(try sys.dupeZ(a, home.dump))) _ = try cl.call("resurrect", .{});
+        msg(">>>>>>>>>> RTZ updated", .{});
+        return printList(a, &out, try cl.call("list", .{}), env);
+    }
+    if (eq(u8, cmd, "id")) {
+        if (pos.len == 0) return printErr("missing required argument 'name'", .{});
+        var cl = try x.client();
+        const list = try cl.call("list", .{});
+        // Printed like Node's console.log of an array, as pm2 does.
+        var n: usize = 0;
+        for (list.array.items) |p| if (eq(u8, fstr(p, "name"), pos[0])) {
+            try out.w().print("{s}{d}", .{ if (n == 0) "[ " else ", ", fint(p, "pm_id") });
+            n += 1;
+        };
+        try out.w().writeAll(if (n == 0) "[]\n" else " ]\n");
+        return;
+    }
+    if (eq(u8, cmd, "env")) {
+        if (pos.len == 0) return printErr("missing required argument 'id'", .{});
+        var cl = try x.client();
+        const list = try cl.call("list", .{});
+        const id = std.fmt.parseInt(i64, pos[0], 10) catch -1;
+        for (list.array.items) |p| if (fint(p, "pm_id") == id) return printEnv(&out, field(p, "pm2_env"));
+        return printErr("Modules with id {s} not found", .{pos[0]});
+    }
     if (eq(u8, cmd, "startup")) return cmdStartup(x, true);
     if (eq(u8, cmd, "unstartup")) return cmdStartup(x, false);
     if (eq(u8, cmd, "scale")) {
@@ -620,6 +669,39 @@ pub fn run(a: Allocator, argv: []const []const u8, env: *const std.process.Envir
         if (eq(u8, cmd, name)) return cmdModuleConf(x, cmd);
     }
     return printErr("unknown command '{s}'. Run `rtz help`.", .{cmd});
+}
+
+/// pm2's env: every pm2_env key as `key: value`, with the app's environment
+/// variables among them, since pm2 merges them into pm2_env. Values print as
+/// JavaScript would turn them into strings.
+fn printEnv(out: *Out, env: Value) !void {
+    const w = out.w();
+    var it = env.object.iterator();
+    while (it.next()) |e| {
+        if (std.mem.eql(u8, e.key_ptr.*, "env") and e.value_ptr.* == .object) {
+            var vars = e.value_ptr.object.iterator();
+            while (vars.next()) |v| try w.print("{s}: {s}\n", .{ v.key_ptr.*, if (v.value_ptr.* == .string) v.value_ptr.string else "" });
+            continue;
+        }
+        try w.print("{s}: ", .{e.key_ptr.*});
+        try writeJsString(w, e.value_ptr.*);
+        try w.writeByte('\n');
+    }
+}
+
+fn writeJsString(w: *std.Io.Writer, v: Value) !void {
+    switch (v) {
+        .string, .number_string => |s| try w.writeAll(s),
+        .integer => |i| try w.print("{d}", .{i}),
+        .float => |f| try w.print("{d}", .{f}),
+        .bool => |b| try w.writeAll(if (b) "true" else "false"),
+        .null => try w.writeAll("null"),
+        .array => |arr| for (arr.items, 0..) |item, i| {
+            if (i > 0) try w.writeByte(',');
+            try writeJsString(w, item);
+        },
+        .object => try w.writeAll("[object Object]"),
+    }
 }
 
 /// pm2's module commands for the built-in pm2-logrotate, editing
@@ -878,6 +960,7 @@ fn startConfig(x: Ctx, file: []const u8, action: []const u8) !void {
     var cl = try x.client();
     const list = try cl.call("list", .{});
     const eq = std.mem.eql;
+    const reload = eq(u8, action, "reload") or eq(u8, action, "startOrReload") or eq(u8, action, "startOrGracefulReload");
     for (apps) |entry| {
         if (entry != .object) return printErr("each app must be an object", .{});
         var obj = entry.object;
@@ -900,10 +983,10 @@ fn startConfig(x: Ctx, file: []const u8, action: []const u8) !void {
             const res = try cl.call(action, .{ .target = cfg.name });
             reportIds(if (eq(u8, action, "stop")) "stopProcessId" else "deleteProcessId", cfg.name, res);
         } else if (running) {
-            const res = try cl.call("restart", .{ .target = cfg.name, .config = cfg });
-            reportIds(if (eq(u8, action, "reload")) "reloadProcessId" else "restartProcessId", cfg.name, res);
+            const res = try cl.call(if (reload) "reload" else "restart", .{ .target = cfg.name, .config = cfg });
+            reportIds(if (reload) "reloadProcessId" else "restartProcessId", cfg.name, res);
         } else {
-            if (!eq(u8, action, "start")) config.warn("Applications {s} not running, starting...", .{cfg.name});
+            if (eq(u8, action, "restart") or eq(u8, action, "reload")) config.warn("Applications {s} not running, starting...", .{cfg.name});
             _ = try cl.call("start", .{ .config = cfg });
             msg("App [{s}] launched ({d} instances)", .{ cfg.name, cfg.instances });
         }

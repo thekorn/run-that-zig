@@ -318,6 +318,25 @@ rtz resurrect >/dev/null
 wait_for "resurrect brings both back online" 'map(.pm2_env.status) | join(",")' "online,online"
 check "resurrect keeps the env" "prod" field '.[] | select(.name=="eco-a") | .pm2_env.env.GREETING'
 
+# --- id, env, update, startOrRestart, cleardump ----------------------------
+eco_a=$(field '.[] | select(.name=="eco-a") | .pm_id')
+check "id prints the pm_ids like pm2" "[ $eco_a ]" rtz id eco-a
+check "id of an unknown app is empty" "[]" rtz id nope
+check "env prints the app's variables" "GREETING: prod" sh -c "\"$RTZ\" env $eco_a | grep '^GREETING:'"
+check "env of an unknown id fails" "[RTZ][ERROR] Modules with id 999 not found" sh -c "\"$RTZ\" env 999 2>&1 >/dev/null"
+old_daemon=$(cat "$RTZ_HOME/rtz.pid")
+rtz update >/dev/null 2>&1
+[[ "$(cat "$RTZ_HOME/rtz.pid")" != "$old_daemon" ]] && pass "update starts a new daemon" || fail "update starts a new daemon"
+wait_for "update brings the apps back" 'map(.pm2_env.status) | join(",")' "online,online"
+rtz delete eco-b >/dev/null
+before=$(field '.[] | select(.name=="eco-a") | .pm2_env.restart_time')
+rtz startOrRestart ecosystem.json --env production >/dev/null 2>&1
+wait_for "startOrRestart starts missing apps" 'map(.name) | sort | join(",")' "eco-a,eco-b"
+check "startOrRestart restarts running ones" "$((before + 1))" field '.[] | select(.name=="eco-a") | .pm2_env.restart_time'
+rtz cleardump >/dev/null
+check "cleardump empties the dump" "[]" cat "$RTZ_HOME/dump.rtz"
+rtz save >/dev/null
+
 # --- logs streaming ----------------------------------------------------------
 rtz logs eco-a --raw --lines 0 > stream.txt 2>&1 &
 logs_pid=$!
