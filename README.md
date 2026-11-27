@@ -102,6 +102,15 @@ app reading stdin waits for input instead of seeing end of file.
 the separator instead of a newline when one is given). Cluster instances
 get `/dev/null`, and both commands refuse them, as pm2 does.
 
+`rtz monit` (or `dashboard`, `dash`) is pm2's terminal dashboard: the process
+list with memory, CPU and status, the selected app's logs newest first, its
+metadata, and an empty Custom Metrics board (rtz apps report none). Up/down
+selects an app, PgUp/PgDn scrolls its logs, and q, Esc or Ctrl-C exits.
+`--lines N` sets how many log lines are kept per app (default 200, at most
+10000), preloaded from the log files. Unlike pm2, the process list is widened
+when needed so each line's status fits, and left/right board switching and
+the mouse are not supported.
+
 ## Startup scripts
 
 `rtz startup` installs a boot service that runs `rtz resurrect`, so the apps

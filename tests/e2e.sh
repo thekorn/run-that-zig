@@ -401,6 +401,16 @@ check "error prefixes are red" "yes" sh -c "env -u NO_COLOR FORCE_COLOR=1 \"$RTZ
 check "describe styles its keys like pm2" "yes" sh -c "env -u NO_COLOR FORCE_COLOR=1 \"$RTZ\" describe eco-a | grep -q \"\$(printf '\\033')\\[1m\$(printf '\\033')\\[36mexec cwd\" && echo yes"
 check "logs prefixes stdout green" "yes" sh -c "env -u NO_COLOR FORCE_COLOR=1 \"$RTZ\" logs eco-a --nostream --lines 1 --out | grep -q \"\$(printf '\\033')\\[32m[0-9]*|eco-a\" && echo yes"
 
+# --- monit dashboard ---------------------------------------------------------
+check "monit needs a terminal" "[RTZ][ERROR] monit needs a terminal" sh -c "\"$RTZ\" monit </dev/null 2>&1 >/dev/null"
+# util-linux script gives monit a pseudo-terminal; q quits.
+if script -qfec true /dev/null >/dev/null 2>&1; then
+  (sleep 1.5; printf q) | timeout 10 script -qfec "\"$RTZ\" monit" /dev/null > monit.txt 2>&1
+  check "monit exits on q" "0" echo "$?"
+  check "monit draws pm2's boards" "yes" sh -c "grep -q 'Process List' monit.txt && grep -q 'eco-a' monit.txt && grep -q ' Metadata ' monit.txt && echo yes"
+  check "monit restores the terminal" "yes" sh -c "tail -c 40 monit.txt | grep -q \"\$(printf '\\033')\\[?1049l\" && echo yes"
+fi
+
 # --- log rotation (built-in pm2-logrotate) ---------------------------------
 cat > counter.sh <<'EOF'
 #!/bin/bash

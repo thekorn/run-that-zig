@@ -8,6 +8,7 @@ const paths = @import("paths.zig");
 const config = @import("config.zig");
 const daemon = @import("daemon.zig");
 const timefmt = @import("timefmt.zig");
+const dashboard = @import("monit.zig");
 const modconf = @import("modconf.zig");
 const logrotate = @import("logrotate.zig");
 const startup = @import("startup.zig");
@@ -18,7 +19,7 @@ const ObjectMap = std.json.ObjectMap;
 
 pub const Failed = error{Reported};
 
-fn printErr(comptime fmt: []const u8, args: anytype) Failed {
+pub fn printErr(comptime fmt: []const u8, args: anytype) Failed {
     var buf: [2048]u8 = undefined;
     sys.writeAll(2, std.fmt.bufPrint(&buf, "{s}" ++ fmt ++ "\n", .{sys.tag(.err)} ++ args) catch "[RTZ][ERROR]\n");
     return error.Reported;
@@ -26,14 +27,17 @@ fn printErr(comptime fmt: []const u8, args: anytype) Failed {
 
 // ------------------------------------------------------------------ client
 
-const Client = struct {
+pub const Client = struct {
     a: Allocator,
     fd: c.fd_t,
     next_id: i64 = 1,
     buf: std.ArrayList(u8) = .empty,
+    /// Where requests and parsed replies go, when not `a`: a long-running
+    /// client such as monit resets it instead of growing forever.
+    msg_a: ?Allocator = null,
 
-    fn call(cl: *Client, method: []const u8, params: anytype) !Value {
-        var aw: std.Io.Writer.Allocating = .init(cl.a);
+    pub fn call(cl: *Client, method: []const u8, params: anytype) !Value {
+        var aw: std.Io.Writer.Allocating = .init(cl.msg_a orelse cl.a);
         try aw.writer.print("{{\"id\":{d},\"method\":\"{s}\",\"params\":", .{ cl.next_id, method });
         try std.json.Stringify.value(params, .{}, &aw.writer);
         try aw.writer.writeAll("}\n");
@@ -48,13 +52,14 @@ const Client = struct {
         }
     }
 
-    fn readMessage(cl: *Client) !?Value {
+    pub fn readMessage(cl: *Client) !?Value {
         while (true) {
             if (std.mem.indexOfScalar(u8, cl.buf.items, '\n')) |nl| {
-                const line = try cl.a.dupe(u8, cl.buf.items[0..nl]);
+                const ma = cl.msg_a orelse cl.a;
+                const line = try ma.dupe(u8, cl.buf.items[0..nl]);
                 std.mem.copyForwards(u8, cl.buf.items, cl.buf.items[nl + 1 ..]);
                 cl.buf.shrinkRetainingCapacity(cl.buf.items.len - nl - 1);
-                return try std.json.parseFromSliceLeaky(Value, cl.a, line, .{});
+                return try std.json.parseFromSliceLeaky(Value, ma, line, .{});
             }
             var tmp: [65536]u8 = undefined;
             const n = c.read(cl.fd, &tmp, tmp.len);
@@ -65,7 +70,7 @@ const Client = struct {
     }
 };
 
-fn connect(a: Allocator, home: paths.Home, autostart: bool) !?Client {
+pub fn connect(a: Allocator, home: paths.Home, autostart: bool) !?Client {
     if (try sys.connectUnix(home.sock)) |fd| return .{ .a = a, .fd = fd };
     if (!autostart) return null;
     msg("Spawning RTZ daemon with rtz_home={s}", .{home.root});
@@ -274,15 +279,15 @@ fn msg(comptime fmt: []const u8, args: anytype) void {
     sys.writeAll(1, std.fmt.bufPrint(&buf, "{s}" ++ fmt ++ "\n", .{sys.tag(.msg)} ++ args) catch return);
 }
 
-fn field(v: Value, key: []const u8) Value {
+pub fn field(v: Value, key: []const u8) Value {
     if (v != .object) return .null;
     return v.object.get(key) orelse .null;
 }
-fn fstr(v: Value, key: []const u8) []const u8 {
+pub fn fstr(v: Value, key: []const u8) []const u8 {
     const f = field(v, key);
     return if (f == .string) f.string else "";
 }
-fn fint(v: Value, key: []const u8) i64 {
+pub fn fint(v: Value, key: []const u8) i64 {
     const f = field(v, key);
     return switch (f) {
         .integer => |i| i,
@@ -309,7 +314,7 @@ fn displayWidth(s: []const u8) usize {
 }
 
 /// ANSI styles with the codes ansis (pm2's chalk) emits.
-const Style = struct {
+pub const Style = struct {
     open: []const u8,
     close: []const u8,
 
@@ -384,7 +389,7 @@ fn table(w: *std.Io.Writer, header: []const []const u8, rows: []const []const []
 }
 
 /// pm2's timeSince.
-fn since(a: Allocator, ms: i64) ![]const u8 {
+pub fn since(a: Allocator, ms: i64) ![]const u8 {
     const s = @divFloor(@max(ms, 0), 1000);
     if (s < 60) return std.fmt.allocPrint(a, "{d}s", .{s});
     if (s < 3600) return std.fmt.allocPrint(a, "{d}m", .{@divFloor(s, 60)});
@@ -539,6 +544,7 @@ const usage =
     \\  send <pm_id> <line>                write a line to a fork-mode app's stdin
     \\  attach <pm_id> [separator]         show an app's output and send it what you type
     \\  pid [name]                         print pids
+    \\  monit|dashboard|dash [--lines N]    terminal dashboard of processes, logs and metadata
     \\  id <name>                          print the pm_ids of an app
     \\  env <id>                           print a process's environment
     \\  startup [systemd|openrc|launchd]   run `rtz resurrect` at boot
@@ -724,6 +730,7 @@ pub fn run(a: Allocator, argv: []const []const u8, env: *const std.process.Envir
         return printList(a, &out, try cl.call("list", .{}), env);
     }
     if (eq(u8, cmd, "attach")) return cmdAttach(x);
+    if (eq(u8, cmd, "monit") or eq(u8, cmd, "dashboard") or eq(u8, cmd, "dash")) return dashboard.run(home, x.p.str("@lines"));
     if (eq(u8, cmd, "pid")) {
         var cl = try x.client();
         const list = try cl.call("list", .{});
@@ -1151,7 +1158,7 @@ fn cmdAction(x: Ctx, method: []const u8, action: []const u8) !void {
 }
 
 /// The last `n` lines of a file.
-fn tail(a: Allocator, path: []const u8, n: usize) ![]const u8 {
+pub fn tail(a: Allocator, path: []const u8, n: usize) ![]const u8 {
     const z = try sys.dupeZ(a, path);
     const fd = c.open(z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
     if (fd < 0) return "";

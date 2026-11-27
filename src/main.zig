@@ -24,5 +24,6 @@ test {
     _ = @import("logrotate.zig");
     _ = @import("modconf.zig");
     _ = @import("startup.zig");
+    _ = @import("monit.zig");
     _ = cli;
 }
