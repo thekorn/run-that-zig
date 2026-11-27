@@ -21,7 +21,7 @@ const top_pct = 70;
 const refresh_ms = 1000;
 /// Columns of a list line with a 7-letter status, plus the borders.
 const list_line_w = 54;
-const footer = " up/down: select process | PgUp/PgDn: scroll logs | q/Esc/Ctrl-C: exit";
+const footer = " left/right: switch boards | up/down: scroll | Ctrl-up/down, PgUp/PgDn: page logs | q/Esc/Ctrl-C: exit";
 
 var sig_fd: c.fd_t = -1;
 
@@ -51,6 +51,10 @@ const State = struct {
     selected_id: ?i64 = null,
     /// Log lines skipped from the newest one.
     scroll: usize = 0,
+    /// Metadata rows skipped from the top.
+    meta_scroll: usize = 0,
+    /// The board up/down acts on; left/right cycles in pm2's order.
+    focus: Board = .list,
     cols: usize = 80,
     rows: usize = 24,
 
@@ -59,6 +63,7 @@ const State = struct {
         st.selected = @min(i, st.procs.len - 1);
         st.selected_id = cli.fint(st.procs[st.selected], "pm_id");
         st.scroll = 0;
+        st.meta_scroll = 0;
     }
 
     fn logRows(st: State) usize {
@@ -203,6 +208,20 @@ fn fetch(lister: *cli.Client, arena: *std.heap.ArenaAllocator, st: *State) !void
 }
 
 /// Returns true when the user asked to quit.
+const Board = enum {
+    list,
+    logs,
+    metrics,
+    metadata,
+
+    fn next(b: Board, step: i2) Board {
+        const n = 4;
+        return @fromBackingInt(@intCast(@as(usize, @intCast(@mod(@as(isize, @backingInt(b)) + step, n)))));
+    }
+};
+
+const metadata_rows = 11;
+
 fn handleKeys(st: *State, logs: *Logs, k: []const u8) bool {
     var i: usize = 0;
     while (i < k.len) {
@@ -216,15 +235,38 @@ fn handleKeys(st: *State, logs: *Logs, k: []const u8) bool {
                 }
                 const page = st.logRows();
                 const count = if (st.selected_id) |id| logs.count(id) else 0;
-                switch (k[i + 2]) {
-                    'A' => if (st.selected > 0) st.select(st.selected - 1),
-                    'B' => st.select(st.selected + 1),
-                    // Newest first: page down goes to older lines.
-                    '5' => st.scroll -|= page,
-                    '6' => st.scroll = @min(st.scroll + page, count -| 1),
+                // Ctrl-up/down arrive as ESC [ 1 ; 5 A/B and page like PgUp/PgDn.
+                var key = k[i + 2];
+                var len: usize = 3;
+                if (key == '1' and i + 5 < k.len and k[i + 3] == ';' and k[i + 4] == '5') {
+                    key = if (k[i + 5] == 'A') '5' else if (k[i + 5] == 'B') '6' else 0;
+                    len = 6;
+                }
+                switch (key) {
+                    'C' => st.focus = st.focus.next(1),
+                    'D' => st.focus = st.focus.next(-1),
+                    'A', 'B' => {
+                        const up = key == 'A';
+                        switch (st.focus) {
+                            .list => if (up) {
+                                if (st.selected > 0) st.select(st.selected - 1);
+                            } else st.select(st.selected + 1),
+                            // Newest first: down goes to older lines.
+                            .logs => st.scroll = if (up) st.scroll -| 1 else @min(st.scroll + 1, count -| 1),
+                            .metadata => st.meta_scroll = if (up) st.meta_scroll -| 1 else @min(st.meta_scroll + 1, metadata_rows - 1),
+                            .metrics => {},
+                        }
+                    },
+                    // As pm2, paging only moves a focused log board.
+                    '5' => if (st.focus == .logs) {
+                        st.scroll -|= page;
+                    },
+                    '6' => if (st.focus == .logs) {
+                        st.scroll = @min(st.scroll + page, count -| 1);
+                    },
                     else => {},
                 }
-                i += 3;
+                i += len;
                 if (i < k.len and k[i] == '~') i += 1;
                 continue;
             },
@@ -379,6 +421,11 @@ fn drawBox(w: *std.Io.Writer, b: Box, lines: []const []const u8, selected: ?usiz
     try w.writeAll("┘\x1b[0m");
 }
 
+/// The focused board's border is blue, the others white, as in pm2.
+fn border(st: *const State, b: Board) []const u8 {
+    return if (st.focus == b) "\x1b[34m" else "\x1b[37m";
+}
+
 fn draw(a: Allocator, st: *State, logs: *Logs, clear: bool) !void {
     var aw: std.Io.Writer.Allocating = .init(a);
     const w = &aw.writer;
@@ -407,7 +454,7 @@ fn draw(a: Allocator, st: *State, logs: *Logs, clear: bool) !void {
         if (items.items.len == list_rows) break;
         try items.append(a, try procItem(a, p, total_mem));
     }
-    try drawBox(w, .{ .x = 1, .y = 1, .w = left_w, .h = top_h, .label = " Process List ", .border = "\x1b[34m", .pad = 0 }, items.items, if (st.procs.len > 0) st.selected - first else null);
+    try drawBox(w, .{ .x = 1, .y = 1, .w = left_w, .h = top_h, .label = " Process List ", .border = border(st, .list), .pad = 0 }, items.items, if (st.procs.len > 0) st.selected - first else null);
 
     const sel: ?Value = if (st.procs.len > 0) st.procs[st.selected] else null;
     // Logs, newest first.
@@ -420,11 +467,11 @@ fn draw(a: Allocator, st: *State, logs: *Logs, clear: bool) !void {
             while (i > 0 and log_lines.items.len < top_h - 2) : (i -= 1) try log_lines.append(a, buf.items[i - 1]);
         }
     }
-    try drawBox(w, .{ .x = left_w + 1, .y = 1, .w = right_w, .h = top_h, .label = label }, log_lines.items, null);
+    try drawBox(w, .{ .x = left_w + 1, .y = 1, .w = right_w, .h = top_h, .label = label, .border = border(st, .logs) }, log_lines.items, null);
 
     // rtz apps report no custom metrics (pm2's axm probes).
-    try drawBox(w, .{ .x = 1, .y = top_h + 1, .w = left_w, .h = bottom_h, .label = " Custom Metrics " }, &.{}, null);
-    try drawBox(w, .{ .x = left_w + 1, .y = top_h + 1, .w = right_w, .h = bottom_h, .label = " Metadata " }, if (sel) |p| try metadata(a, p, now) else &.{}, null);
+    try drawBox(w, .{ .x = 1, .y = top_h + 1, .w = left_w, .h = bottom_h, .label = " Custom Metrics ", .border = border(st, .metrics) }, &.{}, null);
+    try drawBox(w, .{ .x = left_w + 1, .y = top_h + 1, .w = right_w, .h = bottom_h, .label = " Metadata ", .border = border(st, .metadata) }, if (sel) |p| (try metadata(a, p, now))[st.meta_scroll..] else &.{}, null);
 
     try w.print("\x1b[{d};1H", .{st.rows});
     try fit(w, footer, st.cols);
@@ -528,4 +575,24 @@ test "sanitize keeps what a terminal shows" {
     out.clearRetainingCapacity();
     try sanitize(&out, "\x1b]0;title\x07\x1b[2K\x1b[31mred\x1b[0m\ta\x01b");
     try std.testing.expectEqualStrings("\x1b[31mred\x1b[0m    ab", out.items);
+}
+
+test "left/right cycle the boards and keys act on the focused one" {
+    var logs: Logs = .{ .max = 10 };
+    defer logs.deinit();
+    var st: State = .{ .selected_id = 7 };
+    for (0..3) |i| try logs.push(7, "app", false, if (i == 0) "a" else "b");
+    try std.testing.expect(!handleKeys(&st, &logs, "\x1b[C"));
+    try std.testing.expectEqual(Board.logs, st.focus);
+    // On the logs board, down scrolls to older lines and stops at the oldest.
+    _ = handleKeys(&st, &logs, "\x1b[B\x1b[B\x1b[B");
+    try std.testing.expectEqual(@as(usize, 2), st.scroll);
+    // Left from the list wraps to metadata; paging leaves the logs alone there.
+    _ = handleKeys(&st, &logs, "\x1b[D\x1b[D\x1b[6~\x1b[1;5B\x1b[B");
+    try std.testing.expectEqual(Board.metadata, st.focus);
+    try std.testing.expectEqual(@as(usize, 2), st.scroll);
+    try std.testing.expectEqual(@as(usize, 1), st.meta_scroll);
+    _ = handleKeys(&st, &logs, "\x1b[C");
+    try std.testing.expectEqual(Board.list, st.focus);
+    try std.testing.expect(handleKeys(&st, &logs, "q"));
 }
