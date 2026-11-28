@@ -133,10 +133,12 @@ when needed so each line's status fits, and the mouse is not supported.
 ## Mac app
 
 `desktop/` is a macOS app for rtz, drawn with
-[nanoui](https://github.com/justrach/nanoui): a window version of `rtz monit`.
-It lists the daemon's apps (status, CPU, memory, restarts, uptime) once a
-second, and shows the selected app's metadata and the tails of its output and
-error logs. Its buttons run the `rtz` CLI bundled in the app: Start… (a script
+[nanoui](https://github.com/justrach/nanoui) in the look of its activity
+monitor, [nanomon](https://github.com/justrach/nanomon) (its warm light and
+dark palettes, sidebar and dot graphs): a window version of `rtz monit`. The
+sidebar lists the daemon's apps once a second; the selected app's page shows
+its CPU and memory over the last two minutes, its output and error logs, and
+its details and files. Its buttons run the `rtz` CLI bundled in the app: Start… (a script
 or an ecosystem file, started from that file's directory), Restart, Reload,
 Stop, Start, Flush logs, Delete, Save and Resurrect. When no daemon answers on
 `$RTZ_HOME/rtz.sock`, it offers to start one or resurrect the saved apps.

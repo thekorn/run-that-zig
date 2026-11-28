@@ -12,6 +12,26 @@ const Allocator = std.mem.Allocator;
 /// Lines of each log kept on screen.
 pub const log_lines = 400;
 pub const refresh_ms = 1000;
+/// Samples of CPU and memory kept per app for the graphs.
+pub const samples = 120;
+
+/// An app's recent CPU (%) and memory (bytes), oldest first.
+pub const History = struct {
+    cpu: [samples]f32 = @splat(0),
+    mem: [samples]f32 = @splat(0),
+    len: usize = 0,
+
+    fn push(h: *History, cpu: f32, mem: f32) void {
+        if (h.len == samples) {
+            std.mem.copyForwards(f32, h.cpu[0 .. samples - 1], h.cpu[1..]);
+            std.mem.copyForwards(f32, h.mem[0 .. samples - 1], h.mem[1..]);
+            h.len -= 1;
+        }
+        h.cpu[h.len] = cpu;
+        h.mem[h.len] = mem;
+        h.len += 1;
+    }
+};
 
 pub const State = struct {
     gpa: Allocator,
@@ -31,6 +51,9 @@ pub const State = struct {
     err_tail: []const u8 = "",
     /// Wall-clock milliseconds of the snapshot, for uptimes.
     now_ms: i64 = 0,
+
+    /// By pm_id.
+    history: std.AutoHashMapUnmanaged(i64, History) = .empty,
 
     selected: ?i64 = null,
     log_tab: usize = 0,
@@ -63,6 +86,7 @@ pub const State = struct {
             s.gpa.free(r.label);
         }
         s.daemon.deinit();
+        s.history.deinit(s.gpa);
         s.snap.deinit();
         s.last_command.deinit(s.gpa);
         s.gpa.free(s.message);
@@ -72,6 +96,18 @@ pub const State = struct {
         const id = s.selected orelse return null;
         for (s.procs) |*p| if (p.id == id) return p;
         return null;
+    }
+
+    pub fn historyOf(s: *const State, id: i64) ?*const History {
+        return s.history.getPtr(id);
+    }
+
+    fn sample(s: *State) void {
+        for (s.procs) |p| {
+            const e = s.history.getOrPut(s.gpa, p.id) catch continue;
+            if (!e.found_existing) e.value_ptr.* = .{};
+            e.value_ptr.push(@floatCast(p.cpu), @floatFromInt(p.memory));
+        }
     }
 
     pub fn select(s: *State, id: i64) void {
@@ -93,6 +129,7 @@ pub const State = struct {
         s.connected = procs != null;
         s.daemon_pid = s.daemon.pid;
         s.procs = procs orelse &.{};
+        s.sample();
         if (s.selectedProc() == null) s.selected = if (s.procs.len > 0) s.procs[0].id else null;
         s.loadLogs();
     }
@@ -102,6 +139,7 @@ pub const State = struct {
         s.connected = true;
         s.procs = s.snap.allocator().dupe(rtz.Proc, procs) catch &.{};
         s.now_ms = now_ms;
+        s.sample();
         if (s.selectedProc() == null) s.selected = if (s.procs.len > 0) s.procs[0].id else null;
         s.loadLogs();
     }
