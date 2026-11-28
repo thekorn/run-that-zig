@@ -130,6 +130,31 @@ Ctrl-C exits.
 10000), preloaded from the log files. Unlike pm2, the process list is widened
 when needed so each line's status fits, and the mouse is not supported.
 
+## Mac app
+
+`desktop/` is a macOS app for rtz, drawn with
+[nanoui](https://github.com/justrach/nanoui): a window version of `rtz monit`.
+It lists the daemon's apps (status, CPU, memory, restarts, uptime) once a
+second, and shows the selected app's metadata and the tails of its output and
+error logs. Its buttons run the `rtz` CLI bundled in the app: Start… (a script
+or an ecosystem file, started from that file's directory), Restart, Reload,
+Stop, Start, Flush logs, Delete, Save and Resurrect. When no daemon answers on
+`$RTZ_HOME/rtz.sock`, it offers to start one or resurrect the saved apps.
+
+```sh
+cd desktop
+zig build            # zig-out/RTZ.app (with rtz in Contents/MacOS), zig-out/bin/rtz-desktop
+zig build run        # open the window
+zig build test       # the view rendered offscreen with nanoui's ui.Tester
+open zig-out/RTZ.app
+```
+
+It builds rtz itself from the repository root, so the CLI and the app always
+match. Opened from the Finder, an app gets launchd's short `PATH`, so the app
+puts `/opt/homebrew/bin` and `/usr/local/bin` first for the daemon it starts
+and the apps that daemon runs (`node`, `python3`). An already running daemon
+keeps the environment it started with.
+
 ## Startup scripts
 
 `rtz startup` installs a boot service that runs `rtz resurrect`, so the apps
