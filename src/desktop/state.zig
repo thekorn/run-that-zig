@@ -4,7 +4,7 @@
 //! main thread as it arrives.
 const std = @import("std");
 const nanoui = @import("nanoui");
-const sys = @import("sys");
+const sys = @import("lib").sys;
 const rtz = @import("rtz.zig");
 
 const Allocator = std.mem.Allocator;

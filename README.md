@@ -32,7 +32,13 @@ zig build              # zig-out/bin/rtz
 zig build test         # unit tests
 zig build e2e          # end-to-end tests against a real daemon (needs bash, jq)
 zig build lint         # zlinter (https://github.com/kurtwagner/zlinter)
+zig build app          # the Mac app, zig-out/RTZ.app (macOS only; see Mac app)
 ```
+
+The sources are split by entrypoint: `src/cli/` is the `rtz` command
+(`main.zig`, the commands and `rtz monit`), `src/desktop/` the Mac app, and
+`src/lib/` rtz's core that both import as `lib` (the daemon, config files,
+watch mode, log rotation, startup scripts and the system calls under them).
 
 With [devenv](https://devenv.sh), `devenv shell` provides Zig 0.17.1, ZLS,
 node and jq, and `devenv test` runs the unit and end-to-end tests.
@@ -167,7 +173,7 @@ when needed so each line's status fits, and the mouse is not supported.
 
 ## Mac app
 
-`desktop/` is a macOS app for rtz, drawn with
+`src/desktop/` is a macOS app for rtz, drawn with
 [nanoui](https://github.com/justrach/nanoui) in the look of its activity
 monitor, [nanomon](https://github.com/justrach/nanomon) (its warm light and
 dark palettes, sidebar and dot graphs): a window version of `rtz monit`. The
@@ -179,16 +185,15 @@ Stop, Start, Flush logs, Delete, Save and Resurrect. When no daemon answers on
 `$RTZ_HOME/rtz.sock`, it offers to start one or resurrect the saved apps.
 
 ```sh
-cd desktop
-zig build            # zig-out/RTZ.app (with rtz in Contents/MacOS), zig-out/bin/rtz-desktop
-zig build run        # open the window
-zig build test       # the view rendered offscreen with nanoui's ui.Tester
+zig build app        # zig-out/RTZ.app (with rtz in Contents/MacOS), zig-out/bin/rtz-desktop
+zig build run-app    # open the window
+zig build test       # on macOS, also renders the view offscreen with nanoui's ui.Tester
 open zig-out/RTZ.app
 ```
 
-It builds rtz itself from the repository root, so the CLI and the app always
-match. Opened from the Finder, an app gets launchd's short `PATH`, so the app
-puts `/opt/homebrew/bin` and `/usr/local/bin` first for the daemon it starts
+The app is built in the same build as the CLI, so the two always match;
+`zig build` alone builds only the CLI, also on macOS. Opened from the Finder,
+an app gets launchd's short `PATH`, so the app puts `/opt/homebrew/bin` and `/usr/local/bin` first for the daemon it starts
 and the apps that daemon runs (`node`, `python3`). An already running daemon
 keeps the environment it started with.
 
@@ -232,7 +237,7 @@ process, waits until it listens (or calls `process.send('ready')` with
 
 How instances share a port: pm2 uses Node's `cluster` module in its Node
 daemon. rtz runs every instance as its own supervised process and loads
-`src/cluster_preload.js` with `node -r`:
+`src/lib/cluster_preload.js` with `node -r`:
 
 - For the port the app declares (`port`, `--port` or `PORT`), the daemon
   opens one listening socket and every instance inherits it; the preload turns

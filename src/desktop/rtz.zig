@@ -3,7 +3,7 @@
 //! `rtz` CLI bundled next to the app, and the tails of the apps' log files.
 const std = @import("std");
 const c = std.c;
-const sys = @import("sys");
+const sys = @import("lib").sys;
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;

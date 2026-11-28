@@ -10,10 +10,10 @@ let
   fs = lib.fileset;
 
   # Zig packages from build.zig.zon (zlinter, which build.zig imports even
-  # when only rtz is built). Zig 0.17 extracts them into ./zig-pkg, so that
-  # directory is fetched here, with network access, as a fixed-output
-  # derivation. When build.zig.zon's dependencies change, set hash to "" and
-  # use the hash the build reports.
+  # when only rtz is built, and nanoui for the Mac app). Zig 0.17 extracts
+  # them into ./zig-pkg, so that directory is fetched here, with network
+  # access, as a fixed-output derivation. When build.zig.zon's dependencies
+  # change, set hash to "" and use the hash the build reports.
   deps = runCommand "rtz-zig-deps"
     {
       src = fs.toSource {
@@ -25,7 +25,7 @@ let
       };
       nativeBuildInputs = [ zig ];
       outputHashMode = "recursive";
-      outputHash = "sha256-Ih9nPAn7TckrgfnwVdawcYQJbladGik1DbIgBXYdPO4=";
+      outputHash = "sha256-Yi4SAE/PY29Uc3GCboupiDJW0fgw3Y6E3e+NiXjyY8w=";
     }
     ''
       export ZIG_GLOBAL_CACHE_DIR=$(mktemp -d)

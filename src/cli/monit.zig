@@ -5,8 +5,9 @@
 //! key help line at the bottom.
 const std = @import("std");
 const c = std.c;
-const sys = @import("sys.zig");
-const paths = @import("paths.zig");
+const lib = @import("lib");
+const sys = lib.sys;
+const paths = lib.paths;
 const cli = @import("cli.zig");
 
 const Allocator = std.mem.Allocator;

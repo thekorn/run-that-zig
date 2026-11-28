@@ -3,7 +3,7 @@
 //! next to it (RTZ.app/Contents/MacOS/rtz) for every action.
 const std = @import("std");
 const nanoui = @import("nanoui");
-const sys = @import("sys");
+const sys = @import("lib").sys;
 const State = @import("state.zig").State;
 const view = @import("view.zig").view;
 const refresh_ms = @import("state.zig").refresh_ms;

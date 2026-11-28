@@ -2,16 +2,17 @@
 //! driving the daemon over RTZ_HOME/rtz.sock (started on first use).
 const std = @import("std");
 const c = std.c;
-const sys = @import("sys.zig");
-const app = @import("app.zig");
-const paths = @import("paths.zig");
-const config = @import("config.zig");
-const daemon = @import("daemon.zig");
-const timefmt = @import("timefmt.zig");
+const lib = @import("lib");
+const sys = lib.sys;
+const app = lib.app;
+const paths = lib.paths;
+const config = lib.config;
+const daemon = lib.daemon;
+const timefmt = lib.timefmt;
 const dashboard = @import("monit.zig");
-const modconf = @import("modconf.zig");
-const logrotate = @import("logrotate.zig");
-const startup = @import("startup.zig");
+const modconf = lib.modconf;
+const logrotate = lib.logrotate;
+const startup = lib.startup;
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;

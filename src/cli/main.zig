@@ -13,17 +13,6 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test {
-    _ = @import("sys.zig");
-    _ = @import("timefmt.zig");
-    _ = @import("app.zig");
-    _ = @import("paths.zig");
-    _ = @import("config.zig");
-    _ = @import("daemon.zig");
-    _ = @import("watch.zig");
-    _ = @import("yaml.zig");
-    _ = @import("logrotate.zig");
-    _ = @import("modconf.zig");
-    _ = @import("startup.zig");
     _ = @import("monit.zig");
     _ = cli;
 }
