@@ -652,6 +652,42 @@ const Ctx = struct {
     }
 };
 
+/// pm2's ecosystem.tpl and ecosystem-simple.tpl.
+const ecosystem_sample =
+    \\module.exports = {
+    \\  apps : [{
+    \\    script: 'index.js',
+    \\    watch: '.'
+    \\  }, {
+    \\    script: './service-worker/',
+    \\    watch: ['./service-worker']
+    \\  }],
+    \\
+    \\  deploy : {
+    \\    production : {
+    \\      user : 'SSH_USERNAME',
+    \\      host : 'SSH_HOSTMACHINE',
+    \\      ref  : 'origin/master',
+    \\      repo : 'GIT_REPOSITORY',
+    \\      path : 'DESTINATION_PATH',
+    \\      'pre-deploy-local': '',
+    \\      'post-deploy' : 'npm install && rtz reload ecosystem.config.js --env production',
+    \\      'pre-setup': ''
+    \\    }
+    \\  }
+    \\};
+    \\
+;
+const ecosystem_simple =
+    \\module.exports = {
+    \\  apps : [{
+    \\    name   : "app1",
+    \\    script : "./app.js"
+    \\  }]
+    \\}
+    \\
+;
+
 const usage =
     \\Usage: rtz <command> [options]
     \\
@@ -681,6 +717,7 @@ const usage =
     \\  monit|dashboard|dash [--lines N]    terminal dashboard of processes, logs and metadata
     \\  id <name>                          print the pm_ids of an app
     \\  env <id>                           print a process's environment
+    \\  ecosystem|init [simple]            write a sample ecosystem.config.js here
     \\  startup [systemd|openrc|launchd]   run `rtz resurrect` at boot
     \\  unstartup [systemd|openrc|launchd] remove the boot script
     \\  ping                               ping the daemon, starting it if needed
@@ -885,6 +922,15 @@ fn runCommand(a: Allocator, argv: []const []const u8, env: *const std.process.En
         const id = std.fmt.parseInt(i64, pos[0], 10) catch -1;
         for (list.array.items) |p| if (fint(p, "pm_id") == id) return printEnv(&out, field(p, "pm2_env"));
         return printErr("Modules with id {s} not found", .{pos[0]});
+    }
+    if (eq(u8, cmd, "ecosystem") or eq(u8, cmd, "init")) {
+        // pm2's generateSample: overwrites ecosystem.config.js in $PWD.
+        const simple = pos.len > 0 and eq(u8, pos[0], "simple");
+        const dst = try std.Io.Dir.path.join(a, &.{ env.get("PWD") orelse cwd, "ecosystem.config.js" });
+        sys.writeFileAtomic(a, dst, if (simple) ecosystem_simple else ecosystem_sample) catch |e|
+            return printErr("Could not write {s}: {s}", .{ dst, @errorName(e) });
+        msg("File {s} generated", .{dst});
+        return;
     }
     if (eq(u8, cmd, "startup")) return cmdStartup(x, true);
     if (eq(u8, cmd, "unstartup")) return cmdStartup(x, false);

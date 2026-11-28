@@ -577,6 +577,17 @@ check "a non-Node app with --shutdown-with-message is warned about" "1" grep -c 
 rtz delete swmsh >/dev/null
 for app in envy filtered based later tree jsonlog exty written noop att; do rtz delete $app >/dev/null; done
 
+# --- ecosystem / init ------------------------------------------------------
+mkdir -p eco-gen
+(cd eco-gen && PWD="$WORK/eco-gen" "$RTZ" init simple > ../init.txt 2>&1)
+check "init simple writes pm2's simple template" "[RTZ] File $WORK/eco-gen/ecosystem.config.js generated|app1 ./app.js" sh -c "echo \"\$(cat init.txt)|\$(grep -o 'name   : \"app1\"' eco-gen/ecosystem.config.js | cut -d'\"' -f2) \$(grep -o '\"./app.js\"' eco-gen/ecosystem.config.js | tr -d '\"')\""
+(cd eco-gen && PWD="$WORK/eco-gen" "$RTZ" ecosystem >/dev/null 2>&1)
+check "ecosystem overwrites it with the full sample" "1" grep -c "rtz reload ecosystem.config.js --env production" eco-gen/ecosystem.config.js
+if command -v node >/dev/null; then
+  check "the sample loads as an ecosystem file" "index service-worker" sh -c "cd eco-gen && node -e \"console.log(require('./ecosystem.config.js').apps.map(a => a.script.replace(/^\\\\.\\\\/|\\\\/\$|\\\\.js\$/g, '')).join(' '))\""
+fi
+rm -rf eco-gen init.txt
+
 # --- daemon survives SIGTERM gracefully ------------------------------------
 dpid=$(cat "$RTZ_HOME/rtz.pid")
 apppid=$(field '.[] | select(.name=="eco-b") | .pid')
