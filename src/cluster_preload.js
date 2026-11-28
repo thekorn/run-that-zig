@@ -1,6 +1,7 @@
 // rtz cluster-mode preload. The daemon writes this file to
 // $RTZ_HOME/rtz-cluster.js and loads it with `node -r` into every
-// cluster-mode instance.
+// cluster-mode instance, and into fork-mode Node/Bun apps with
+// shutdown_with_message, where only the "shutdown" message part applies.
 //
 // pm2 shares one port between instances through Node's `cluster` module, run
 // inside its Node daemon. rtz runs each instance as its own supervised
@@ -30,6 +31,9 @@ const fs = require('fs');
 const net = require('net');
 
 const fd = Number(process.env.RTZ_IPC_FD);
+// Fork-mode apps load this preload only for shutdown_with_message.
+const cluster = process.env.RTZ_CLUSTER === '1';
+delete process.env.RTZ_CLUSTER;
 const sharedFd = Number(process.env.RTZ_LISTEN_FD);
 const sharedPort = Number(process.env.RTZ_LISTEN_PORT);
 delete process.env.RTZ_IPC_FD;
@@ -50,8 +54,30 @@ function notify(msg) {
 
 const anyHost = (h) => h === undefined || h === '' || h === '0.0.0.0' || h === '::';
 
+// pm2's shutdown_with_message: the daemon writes "shutdown" on fd 3, which
+// the app receives as process.on('message'). Unreferenced, so the channel
+// never keeps the app alive.
+if (fd > 0) {
+  try {
+    const channel = new net.Socket({ fd, readable: true, writable: false });
+    channel.unref();
+    channel.setEncoding('utf8');
+    let buffered = '';
+    channel.on('data', (chunk) => {
+      buffered += chunk;
+      let nl;
+      while ((nl = buffered.indexOf('\n')) >= 0) {
+        const msg = buffered.slice(0, nl);
+        buffered = buffered.slice(nl + 1);
+        process.emit('message', msg);
+      }
+    });
+    channel.on('error', () => {});
+  } catch (_) {}
+}
+
 const listen = net.Server.prototype.listen;
-net.Server.prototype.listen = function (...args) {
+if (cluster) net.Server.prototype.listen = function (...args) {
   const first = args[0];
   if (typeof first === 'number' || (typeof first === 'string' && /^\d+$/.test(first))) {
     // listen(port[, host][, backlog][, cb]) -> listen(options[, cb])
@@ -78,7 +104,7 @@ net.Server.prototype.listen = function (...args) {
   return listen.apply(this, args);
 };
 
-for (const sig of ['SIGINT', 'SIGTERM']) {
+if (cluster) for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, function drain() {
     // The app's own handler decides what the signal does.
     if (process.listenerCount(sig) > 1) return;

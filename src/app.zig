@@ -81,7 +81,16 @@ pub const AppConfig = struct {
     gid: ?u32 = null,
     /// With watch: only changes to files with these extensions (pm2's --ext).
     watch_ext: []const []const u8 = &.{},
+    /// Stop by sending "shutdown" over the IPC channel, as pm2's
+    /// process.send('shutdown'), instead of kill_signal. Node/Bun apps only.
+    shutdown_with_message: bool = false,
 };
+
+/// Node or Bun, the runtimes rtz's preload (cluster mode, IPC) works in.
+pub fn isJsRuntime(interp: []const u8) bool {
+    const base = std.Io.Dir.path.basename(interp);
+    return std.mem.startsWith(u8, base, "node") or std.mem.startsWith(u8, base, "bun");
+}
 
 /// The variables `filter_env: true` keeps (pm2's BASE_ENV_KEYS, with
 /// RTZ_HOME for PM2_HOME).

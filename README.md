@@ -85,7 +85,7 @@ with `node`), and use pm2's keys: `script`, `args`, `interpreter`, `interpreter_
 `out_file`, `error_file`, `log_file`, `pid_file`, `merge_logs`, `disable_logs`,
 `watch`, `ignore_watch`, `watch_delay`, `cron_restart`, `instances`, `exec_mode`,
 `instance_var`, `increment_var`, `wait_ready`, `listen_timeout`, `log_type`,
-`autostart`, `treekill`, `filter_env`, `uid` (alias `user`), `gid`,
+`autostart`, `treekill`, `filter_env`, `shutdown_with_message`, `uid` (alias `user`), `gid`,
 `append_env_to_name`, `execute_command`.
 
 An app gets the environment of the shell that starts it, then `env`, then
@@ -105,6 +105,11 @@ Other start options from pm2: `--no-autostart` adds the app stopped,
 object (`message`, `timestamp`, `type`, `process_id`, `app_name`),
 `--uid`/`--gid` run the app as another user (rtz must run as root; `HOME`
 becomes that user's), `-x`/`--execute-command` forces fork mode,
+`--shutdown-with-message` (`shutdown_with_message`, or `PM2_KILL_USE_MESSAGE`
+for every app) stops a Node.js/Bun app by sending it `'shutdown'`, which it
+receives with `process.on('message')`, instead of `kill_signal`, in fork and
+cluster mode and for the old instance in a reload; `kill_timeout` still ends
+in SIGKILL, and other apps get `kill_signal` as in pm2,
 `-w`/`--write` saves the resolved config as `<name>-pm2.json`, `--attach`
 streams the logs of the apps a command acted on, and `--no-daemon` starts
 the daemon attached to the terminal (if none runs) and then streams every

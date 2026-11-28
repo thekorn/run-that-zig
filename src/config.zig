@@ -214,7 +214,7 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     // any `instances` on a Node/Bun script means cluster mode.
     const instances = try getInstances(a, obj);
     cfg.instances = resolveInstances(instances orelse 1);
-    const js_runtime = isJsRuntime(interp);
+    const js_runtime = app.isJsRuntime(interp);
     var cluster = if (try getString(a, obj, &.{"exec_mode"})) |m| blk: {
         if (std.mem.eql(u8, m, "cluster") or std.mem.eql(u8, m, "cluster_mode")) break :blk true;
         if (std.mem.eql(u8, m, "fork") or std.mem.eql(u8, m, "fork_mode")) break :blk false;
@@ -283,6 +283,11 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
             cfg.cron_restart = t;
         }
     }
+    // pm2's shutdown_with_message, or PM2_KILL_USE_MESSAGE for every app.
+    cfg.shutdown_with_message = try getBool(obj, "shutdown_with_message") orelse
+        (if (ctx.env.get("PM2_KILL_USE_MESSAGE")) |v| v.len > 0 and !std.mem.eql(u8, v, "false") else false);
+    if (cfg.shutdown_with_message and !js_runtime)
+        warn("shutdown_with_message needs a Node.js/Bun script ({s} runs with interpreter '{s}'); it will be stopped with {s}", .{ exec_path, interp, "kill_signal" });
     if (try getString(a, obj, &.{"kill_signal"})) |s| {
         if (sys.signalFromName(s) == null) return invalid("unknown kill_signal {s}", .{s});
         cfg.kill_signal = s;
@@ -393,11 +398,6 @@ pub fn resolveInstances(n: i64) u32 {
     return @intCast(@min(r, 4096));
 }
 
-fn isJsRuntime(interp: []const u8) bool {
-    const base = std.Io.Dir.path.basename(interp);
-    return std.mem.startsWith(u8, base, "node") or std.mem.startsWith(u8, base, "bun");
-}
-
 /// Splits "a,b c" into ["a", "b", "c"].
 fn splitList(a: Allocator, s: []const u8) Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
@@ -506,7 +506,7 @@ test "resolve applies pm2 naming, interpreter and env rules" {
     const fewer = try resolve(a, try parseObj(a, "{\"script\":\"/bin/sh\",\"instances\":-1}"), ctx);
     try std.testing.expectEqual(@max(1, sys.cpuCount() - 1), fewer.instances);
     try std.testing.expect(sh.merge_logs and sh.instances == 1);
-    try std.testing.expect(isJsRuntime("/usr/local/bin/node") and isJsRuntime("bun") and !isJsRuntime("none"));
+    try std.testing.expect(app.isJsRuntime("/usr/local/bin/node") and app.isJsRuntime("bun") and !app.isJsRuntime("none"));
 
     // watch accepts a boolean, a path or a list; paths resolve against cwd.
     const w = try resolve(a, try parseObj(a, "{\"script\":\"true\",\"cwd\":\"/srv\",\"watch\":[\"src\",\"/etc/app\"],\"ignore_watch\":\"logs, *.tmp\",\"watch_delay\":\"2s\"}"), ctx);

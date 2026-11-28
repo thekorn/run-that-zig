@@ -184,6 +184,7 @@ const specs = [_]Spec{
     .{ .long = "uid", .key = "uid" },
     .{ .long = "gid", .key = "gid" },
     .{ .long = "execute-command", .short = 'x', .key = "execute_command", .kind = .flag },
+    .{ .long = "shutdown-with-message", .key = "shutdown_with_message", .kind = .flag },
     // Options of rtz itself rather than of an app.
     .{ .long = "env", .key = "@env" },
     .{ .long = "user", .short = 'u', .key = "@user" },
@@ -696,7 +697,7 @@ const usage =
     \\  --time, --log-date-format, -o/--output, -e/--error, -l/--log, -p/--pid,
     \\  --merge-logs, --disable-logs, --log-type json, --env, --only, -f/--force,
     \\  --no-autostart, --no-treekill, --filter-env [keys], --uid, --gid,
-    \\  -x/--execute-command, -w/--write, --attach, --no-daemon, -- <script args>
+    \\  --shutdown-with-message, -x/--execute-command, -w/--write, --attach, --no-daemon, -- <script args>
     \\  --watch[=paths], --ext <exts>, --ignore-watch <patterns>, --watch-delay <secs|Nms>
     \\  -i/--instances <N|max|-N>, --wait-ready, --listen-timeout, --instance-var
     \\  -c/--cron/--cron-restart <pattern>  restart on a cron schedule ("0" turns it off)

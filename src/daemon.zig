@@ -84,8 +84,9 @@ const Stream = struct {
     pm_id: u32,
     /// The process writing to it; messages from a replaced process are ignored.
     pid: c.pid_t = 0,
-    /// `msg` is fd 3 of a cluster instance, where the preload reports
-    /// "listening" and "ready".
+    /// `msg` is fd 3 of a cluster instance (or of a Node/Bun app with
+    /// shutdown_with_message), a socket where the preload reports
+    /// "listening" and "ready" and the daemon sends "shutdown".
     kind: enum { out, err, msg },
     at_line_start: bool = true,
     dead: bool = false,
@@ -701,9 +702,12 @@ pub const Daemon = struct {
 
         var argv: std.ArrayList(?[*:0]const u8) = .empty;
         const direct = std.mem.eql(u8, p.cfg.exec_interpreter, "none");
+        // The preload's channel on fd 3: every cluster instance, and fork-mode
+        // Node/Bun apps that are stopped with a message.
+        const ipc = cluster or (p.cfg.shutdown_with_message and !direct and app.isJsRuntime(p.cfg.exec_interpreter));
         if (!direct) {
             try argv.append(a, try sys.dupeZ(a, p.cfg.exec_interpreter));
-            if (cluster) {
+            if (ipc) {
                 try argv.append(a, "-r");
                 try argv.append(a, d.home.preload.ptr);
             }
@@ -725,7 +729,8 @@ pub const Daemon = struct {
             const base = std.fmt.parseInt(i64, p.cfg.env.map.get(iv) orelse "0", 10) catch 0;
             try env.put(a, iv, try a.print("{d}", .{base + p.instance}));
         }
-        if (cluster) try env.put(a, "RTZ_IPC_FD", "3");
+        if (ipc) try env.put(a, "RTZ_IPC_FD", "3");
+        if (cluster) try env.put(a, "RTZ_CLUSTER", "1");
         const shared_fd: c.fd_t = if (cluster) d.sharedSocket(p) else -1;
         if (shared_fd >= 0) {
             try env.put(a, "RTZ_LISTEN_FD", "4");
@@ -748,7 +753,7 @@ pub const Daemon = struct {
         try sys.pipe(&err_pipe, false);
         try sys.pipe(&exec_pipe, false);
         var msg_pipe: [2]c.fd_t = .{ -1, -1 };
-        if (cluster) try sys.pipe(&msg_pipe, false);
+        if (ipc) try sys.socketPair(&msg_pipe);
         // As pm2's fork mode, stdin is a pipe the daemon keeps open; cluster
         // instances, which pm2 cannot send lines to, get /dev/null.
         var in_pipe: [2]c.fd_t = .{ -1, -1 };
@@ -849,9 +854,22 @@ pub const Daemon = struct {
         if (p.status == .stopping) return;
         dlog("Stopping app:{s} id:{d}", .{ p.cfg.name, p.pm_id });
         p.status = .stopping;
-        const sig = sys.signalFromName(p.cfg.kill_signal) orelse .INT;
-        signalApp(p, p.pid, sig);
+        d.askToStop(p, p.pid);
         p.kill_deadline = sys.monotonicMs() + @as(i64, @intCast(p.cfg.kill_timeout));
+    }
+
+    /// pm2's killProcess: with shutdown_with_message, "shutdown" over the
+    /// process's channel, else (or without a channel) kill_signal. SIGKILL
+    /// follows after kill_timeout either way.
+    fn askToStop(d: *Daemon, p: *Proc, pid: c.pid_t) void {
+        if (p.cfg.shutdown_with_message) {
+            for (d.streams.items) |s| if (s.kind == .msg and s.pid == pid and !s.dead) {
+                const line = "shutdown\n";
+                if (c.write(s.fd, line, line.len) == line.len) return;
+            };
+            dlog("[AppKill] {d} pid cannot be notified with send()", .{pid});
+        }
+        signalApp(p, pid, sys.signalFromName(p.cfg.kill_signal) orelse .INT);
     }
 
     /// After stopProc: applies after_stop to processes that were not running
@@ -1037,8 +1055,7 @@ pub const Daemon = struct {
             d.pumpReload();
             return;
         }
-        const sig = sys.signalFromName(p.cfg.kill_signal) orelse .INT;
-        signalApp(p, p.old_pid, sig);
+        d.askToStop(p, p.old_pid);
         p.reload = .stopping_old;
         p.reload_deadline = sys.monotonicMs() + @as(i64, @intCast(p.cfg.kill_timeout));
     }

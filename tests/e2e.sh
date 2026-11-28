@@ -552,6 +552,29 @@ if [[ $(id -u) != 0 ]] && sudo -n true 2>/dev/null; then
   sroot kill >/dev/null 2>&1
   sudo -n rm -rf "$RH"
 fi
+if command -v node >/dev/null; then
+  cat > graceful.js <<'EOF'
+process.on('SIGINT', () => console.log('ignored SIGINT'));
+process.on('message', (m) => { if (m === 'shutdown') { console.log('got shutdown'); process.exit(0); } });
+setInterval(() => {}, 1000);
+console.log('up');
+EOF
+  stop_ms() { local t=$(date +%s%N); rtz stop "$1" >/dev/null; echo $(( ($(date +%s%N) - t) / 1000000 )); }
+  rtz start graceful.js --name swm --shutdown-with-message -k 3000 -o swm.log >/dev/null
+  rtz start graceful.js --name nomsg -k 1500 -o /dev/null >/dev/null
+  rtz start graceful.js --name swmc -i 2 --shutdown-with-message -k 3000 -o swmc.log >/dev/null
+  wait_log swm.log up; sleep 0.5
+  ms=$(stop_ms swm)
+  check "--shutdown-with-message stops a fork app with a message" "yes" sh -c "[ $ms -lt 1000 ] && grep -q 'got shutdown' swm.log && echo yes || echo '$ms ms'"
+  ms=$(stop_ms nomsg)
+  check "without it the app ignores kill_signal until SIGKILL" "yes" sh -c "[ $ms -ge 1500 ] && echo yes || echo '$ms ms'"
+  rtz stop swmc >/dev/null
+  check "cluster instances get the shutdown message" "2" sh -c "cat swmc-*.log | grep -c 'got shutdown'"
+  for app in swm nomsg swmc; do rtz delete $app >/dev/null; done
+fi
+rtz start crash.sh --name swmsh --shutdown-with-message --no-autostart > swmsh.txt 2>&1
+check "a non-Node app with --shutdown-with-message is warned about" "1" grep -c "shutdown_with_message needs a Node.js/Bun script" swmsh.txt
+rtz delete swmsh >/dev/null
 for app in envy filtered based later tree jsonlog exty written noop att; do rtz delete $app >/dev/null; done
 
 # --- daemon survives SIGTERM gracefully ------------------------------------

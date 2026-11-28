@@ -146,6 +146,12 @@ pub fn pipe(fds: *[2]fd_t, nonblock: bool) !void {
     }
 }
 
+/// A close-on-exec pair of connected unix stream sockets.
+pub fn socketPair(fds: *[2]fd_t) !void {
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, fds) != 0) return error.SysCall;
+    for (fds) |fd| setCloexec(fd);
+}
+
 /// A close-on-exec unix stream socket; macOS has no SOCK_CLOEXEC.
 fn unixSocket() !fd_t {
     const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
