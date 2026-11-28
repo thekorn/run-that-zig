@@ -79,7 +79,7 @@ Supported commands: `start`, `stop`, `restart`, `reload`, `delete`, `list`
 `flush`, `reloadLogs`, `save`, `resurrect`, `reset`, `sendSignal`, `pid`,
 `scale`, `startup`, `unstartup`, `ping`, `kill`, `startOrRestart`,
 `startOrReload`, `startOrGracefulReload`, `cleardump`, `id`, `env`, `update`,
-`send`, `attach`, `ecosystem` (`init`), and the module commands
+`send`, `attach`, `ecosystem` (`init`), `serve` (`expose`), and the module commands
 `install`, `uninstall`, `set`, `unset`, `get`, `conf`, `config`. Run `rtz help` for the start options.
 
 Targets work as in pm2: an id, a name, a namespace, `all`, or a config file.
@@ -159,6 +159,17 @@ app reading stdin waits for input instead of seeing end of file.
 [separator]` shows the app's output and sends every line you type (ended by
 the separator instead of a newline when one is given). Cluster instances
 get `/dev/null`, and both commands refuse them, as pm2 does.
+
+`rtz serve [path] [port]` (or `expose`) serves a directory over HTTP as an
+app named `static-page-server-<port>` (default `.` on 8080, or `--port`), as
+pm2's Serve.js does: `/` serves `index.html`, a missing file a `404.html` from
+the directory or `404 Not Found`, `--spa` serves `index.html` for unknown
+paths, `--ftp` lists directories without an `index.html` (dotfiles hidden), and
+`--basic-auth-username`/`--basic-auth-password` require those credentials.
+Paths outside the directory get 403, and every 200 carries pm2's CORS headers.
+The server is rtz itself (`rtz __serve`), so it needs no Node.js;
+`PM2_SERVE_HOST` and the other `PM2_SERVE_*` variables work as in pm2.
+`--monitor` (PM2+) is accepted and ignored.
 
 `rtz monit` (or `dashboard`, `dash`) is pm2's terminal dashboard: the process
 list with memory, CPU and status, the selected app's logs newest first, its

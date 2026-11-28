@@ -588,6 +588,29 @@ if command -v node >/dev/null; then
 fi
 rm -rf eco-gen init.txt
 
+# --- serve -------------------------------------------------------------------
+mkdir -p site/sub
+echo '<h1>home</h1>' > site/index.html; echo 'body{}' > site/style.css; echo nested > "site/sub/a b.txt"; echo hide > site/.dot
+check "serve starts static-page-server-<port>" "[RTZ] Serving $WORK/site on port 18911" sh -c "\"$RTZ\" serve site 18911 | grep Serving"
+check "serve answers with the homepage" "200 text/html <h1>home</h1>" sh -c "sleep 0.3; curl -s -o b.txt -w '%{http_code} %{content_type}' localhost:18911/; echo \" \$(cat b.txt)\""
+check "serve sets pm2's content types" "text/css" curl -s -o /dev/null -w '%{content_type}' localhost:18911/style.css
+check "serve decodes paths" "nested" curl -s "localhost:18911/sub/a%20b.txt"
+check "serve answers 404" "404 404 Not Found" sh -c "echo \$(curl -s -w ' %{http_code}' localhost:18911/missing | awk '{print \$NF, \$1, \$2, \$3}')"
+check "serve refuses paths outside the directory" "403" curl -s --path-as-is -o /dev/null -w '%{http_code}' localhost:18911/../../etc/passwd
+check "serve rejects bad escapes" "400 400" sh -c "echo \$(curl -s -o /dev/null -w '%{http_code}' localhost:18911/%) \$(curl -s -o /dev/null -w '%{http_code}' localhost:18911/%00)"
+rtz serve site --port 18912 --spa --name spa >/dev/null
+rtz serve site 18913 --ftp >/dev/null
+rtz serve site 18914 --basic-auth-username u --basic-auth-password p >/dev/null
+sleep 0.3
+check "--spa serves the homepage for unknown paths" "<h1>home</h1>" curl -s localhost:18912/app/route
+check "--ftp lists directories without dotfiles" '<a href="../">../</a> <a href="a%20b.txt">a b.txt</a>' sh -c "echo \$(curl -s localhost:18913/sub/ | grep -o '<a href=\"[^\"]*\">[^<]*</a>')"
+check "--ftp hides dotfiles" "0" sh -c "curl -s localhost:18913/ | grep -c '\\.dot'"
+check "basic auth rejects missing and wrong credentials" "401 401" sh -c "echo \$(curl -s -o /dev/null -w '%{http_code}' localhost:18914/) \$(curl -s -u u:x -o /dev/null -w '%{http_code}' localhost:18914/)"
+check "basic auth accepts the right ones" "<h1>home</h1>" curl -s -u u:p localhost:18914/
+for app in static-page-server-18911 spa static-page-server-18913 static-page-server-18914; do rtz delete $app >/dev/null; done
+check "deleting a server frees its port" "000" sh -c "curl -s -o /dev/null -w '%{http_code}' -m 2 localhost:18911/"
+rm -rf site b.txt
+
 # --- daemon survives SIGTERM gracefully ------------------------------------
 dpid=$(cat "$RTZ_HOME/rtz.pid")
 apppid=$(field '.[] | select(.name=="eco-b") | .pid')

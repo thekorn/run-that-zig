@@ -13,6 +13,7 @@ const dashboard = @import("monit.zig");
 const modconf = lib.modconf;
 const logrotate = lib.logrotate;
 const startup = lib.startup;
+const serve = @import("serve.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -179,6 +180,7 @@ const specs = [_]Spec{
     .{ .long = "cron", .short = 'c', .key = "cron_restart" },
     .{ .long = "cron-restart", .key = "cron_restart" },
     .{ .long = "log-type", .key = "log_type" },
+    .{ .long = "port", .key = "port" },
     .{ .long = "filter-env", .key = "filter_env", .kind = .optional_next },
     .{ .long = "no-autostart", .key = "autostart", .kind = .negate },
     .{ .long = "no-treekill", .key = "treekill", .kind = .negate },
@@ -202,6 +204,12 @@ const specs = [_]Spec{
     .{ .long = "sort", .key = "@sort" },
     .{ .long = "mini-list", .short = 'm', .key = "@mini", .kind = .flag },
     .{ .long = "no-color", .key = "@no_color", .kind = .flag },
+    // rtz serve
+    .{ .long = "spa", .key = "@spa", .kind = .flag },
+    .{ .long = "ftp", .key = "@ftp", .kind = .flag },
+    .{ .long = "basic-auth-username", .key = "@basic_auth_username" },
+    .{ .long = "basic-auth-password", .key = "@basic_auth_password" },
+    .{ .long = "monitor", .key = "@noop", .kind = .optional_next },
     // pm2 options for Node.js and PM2+ features rtz does not have; accepted
     // so pm2 command lines keep working.
     .{ .long = "parallel", .key = "@noop" },
@@ -718,6 +726,8 @@ const usage =
     \\  monit|dashboard|dash [--lines N]    terminal dashboard of processes, logs and metadata
     \\  id <name>                          print the pm_ids of an app
     \\  env <id>                           print a process's environment
+    \\  serve|expose [path] [port]          serve a directory over http (--port, --spa, --ftp,
+    \\                                     --basic-auth-username, --basic-auth-password)
     \\  ecosystem|init [simple]            write a sample ecosystem.config.js here
     \\  startup [systemd|openrc|launchd]   run `rtz resurrect` at boot
     \\  unstartup [systemd|openrc|launchd] remove the boot script
@@ -807,6 +817,7 @@ fn runCommand(a: Allocator, argv: []const []const u8, env: *const std.process.En
         return;
     }
     if (std.mem.eql(u8, cmd, "__daemon")) return daemon.run(std.heap.c_allocator, home);
+    if (std.mem.eql(u8, cmd, "__serve")) return serve.run(a, argv[1..], env);
 
     var cwd_buf: [4096]u8 = undefined;
     const cwd = if (c.getcwd(&cwd_buf, cwd_buf.len)) |p| try a.dupe(u8, std.mem.span(@as([*:0]u8, @ptrCast(p)))) else "/";
@@ -924,6 +935,7 @@ fn runCommand(a: Allocator, argv: []const []const u8, env: *const std.process.En
         for (list.array.items) |p| if (fint(p, "pm_id") == id) return printEnv(&out, field(p, "pm2_env"));
         return printErr("Modules with id {s} not found", .{pos[0]});
     }
+    if (eq(u8, cmd, "serve") or eq(u8, cmd, "expose")) return cmdServe(x);
     if (eq(u8, cmd, "ecosystem") or eq(u8, cmd, "init")) {
         // pm2's generateSample: overwrites ecosystem.config.js in $PWD.
         const simple = pos.len > 0 and eq(u8, pos[0], "simple");
@@ -1348,6 +1360,51 @@ fn cmdStart(x: Ctx) !void {
         started(try cl.call("start", .{ .config = cfg }));
         msg("Done.", .{});
     }
+    if (!x.p.has("@silent")) try printList(x.a, x.out, try cl.call("list", .{}), x.env);
+}
+
+/// pm2's serve: a static file server for [path] (default .) on [port]
+/// (default 8080), run as an app named static-page-server-<port>.
+fn cmdServe(x: Ctx) !void {
+    const pos = x.p.positional.items;
+    const port = x.env.get("PM2_SERVE_PORT") orelse (if (pos.len > 1) pos[1] else null) orelse x.p.str("port") orelse "8080";
+    _ = std.fmt.parseInt(u16, port, 10) catch return printErr("invalid port {s}", .{port});
+    const dir = try std.Io.Dir.path.resolveAlloc(x.a, &.{ x.cwd, x.env.get("PM2_SERVE_PATH") orelse (if (pos.len > 0) pos[0] else ".") });
+    var exe_buf: [4096]u8 = undefined;
+    var obj = try appOptions(x, try sys.selfExe(&exe_buf));
+    _ = obj.orderedRemove("port");
+    var args: std.json.Array = .init(x.a);
+    try args.append(.{ .string = "__serve" });
+    try obj.put(x.a, "args", .{ .array = args });
+    try obj.put(x.a, "interpreter", .{ .string = "none" });
+    try obj.put(x.a, "cwd", .{ .string = dir });
+    if (x.p.str("name") == null) try obj.put(x.a, "name", .{ .string = try x.a.print("static-page-server-{s}", .{port}) });
+    var env: ObjectMap = .empty;
+    if (obj.get("env")) |e| if (e == .object) {
+        env = e.object;
+    };
+    try env.put(x.a, "PM2_SERVE_PORT", .{ .string = port });
+    try env.put(x.a, "PM2_SERVE_PATH", .{ .string = dir });
+    try env.put(x.a, "PM2_SERVE_SPA", .{ .string = if (x.p.has("@spa")) "true" else "false" });
+    try env.put(x.a, "PM2_SERVE_FTP", .{ .string = if (x.p.has("@ftp")) "true" else "false" });
+    if (x.p.str("@basic_auth_username")) |u| if (x.p.str("@basic_auth_password")) |pw| {
+        try env.put(x.a, "PM2_SERVE_BASIC_AUTH", .{ .string = "true" });
+        try env.put(x.a, "PM2_SERVE_BASIC_AUTH_USERNAME", .{ .string = u });
+        try env.put(x.a, "PM2_SERVE_BASIC_AUTH_PASSWORD", .{ .string = pw });
+    };
+    try obj.put(x.a, "env", .{ .object = env });
+    const cfg = try resolveOrReport(x, obj);
+    var cl = try x.client();
+    const list = try cl.call("list", .{});
+    if (existsTarget(list, cfg.name)) {
+        // As pm2's start of a known name: restart it, here with the new options.
+        reportIds("restartProcessId", cfg.name, try cl.call("restart", .{ .target = cfg.name, .config = cfg }));
+    } else {
+        msg("Starting {s} in {s} ({d} instance{s})", .{ cfg.pm_exec_path, cfg.exec_mode, cfg.instances, if (cfg.instances > 1) "s" else "" });
+        started(try cl.call("start", .{ .config = cfg }));
+        msg("Done.", .{});
+    }
+    msg("Serving {s} on port {s}", .{ dir, port });
     if (!x.p.has("@silent")) try printList(x.a, x.out, try cl.call("list", .{}), x.env);
 }
 
