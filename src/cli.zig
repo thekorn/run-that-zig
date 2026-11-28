@@ -73,12 +73,14 @@ pub const Client = struct {
 pub fn connect(a: Allocator, home: paths.Home, autostart: bool) !?Client {
     if (try sys.connectUnix(home.sock)) |fd| return .{ .a = a, .fd = fd };
     if (!autostart) return null;
-    msg("Spawning RTZ daemon with rtz_home={s}", .{home.root});
-    try spawnDaemon(a, home);
+    if (opts.no_daemon) {
+        msg("rtz launched in no-daemon mode", .{});
+    } else msg("Spawning RTZ daemon with rtz_home={s}", .{home.root});
+    try spawnDaemon(a, home, !opts.no_daemon);
     var tries: usize = 0;
     while (tries < 100) : (tries += 1) {
         if (try sys.connectUnix(home.sock)) |fd| {
-            msg("RTZ Successfully daemonized", .{});
+            if (!opts.no_daemon) msg("RTZ Successfully daemonized", .{});
             return .{ .a = a, .fd = fd };
         }
         sys.sleepMs(50);
@@ -87,7 +89,9 @@ pub fn connect(a: Allocator, home: paths.Home, autostart: bool) !?Client {
 }
 
 /// Double-forks a detached `rtz __daemon` with output appended to rtz.log.
-fn spawnDaemon(a: Allocator, home: paths.Home) !void {
+/// Without `detach` (--no-daemon) the daemon stays this process's child, in
+/// its process group, so Ctrl-C stops it with the client.
+fn spawnDaemon(a: Allocator, home: paths.Home, detach: bool) !void {
     try sys.mkdirP(a, home.root);
     var exe_buf: [4096]u8 = undefined;
     const argv = try sys.toArgv(a, &.{ try sys.selfExe(&exe_buf), "__daemon" });
@@ -97,8 +101,10 @@ fn spawnDaemon(a: Allocator, home: paths.Home) !void {
     const pid = c.fork();
     if (pid < 0) return error.SysCall;
     if (pid == 0) {
-        _ = c.setsid();
-        if (c.fork() != 0) c._exit(0);
+        if (detach) {
+            _ = c.setsid();
+            if (c.fork() != 0) c._exit(0);
+        }
         _ = c.dup2(devnull, 0);
         _ = c.dup2(log_fd, 1);
         _ = c.dup2(log_fd, 2);
@@ -106,12 +112,30 @@ fn spawnDaemon(a: Allocator, home: paths.Home) !void {
         _ = c.execve(argv[0].?, argv, @ptrCast(sys.environ));
         c._exit(127);
     }
-    _ = c.waitpid(pid, null, 0);
+    if (detach) _ = c.waitpid(pid, null, 0);
     sys.close(log_fd);
     sys.close(devnull);
 }
 
 // ---------------------------------------------------------------- options
+
+/// Options that apply to the whole invocation rather than one command.
+var opts: struct {
+    no_daemon: bool = false,
+    attach: bool = false,
+    sort: ?[]const u8 = null,
+    mini: bool = false,
+    /// pm_ids a command acted on, for --attach.
+    acted: [256]i64 = undefined,
+    n_acted: usize = 0,
+
+    fn act(o: *@This(), id: i64) void {
+        if (o.n_acted < o.acted.len) {
+            o.acted[o.n_acted] = id;
+            o.n_acted += 1;
+        }
+    }
+} = .{};
 
 /// `optional` is a flag that also takes an inline value: `--watch=src,lib`.
 /// optional takes a value only as --opt=value; optional_next also takes the
@@ -131,19 +155,20 @@ const specs = [_]Spec{
     .{ .long = "min-uptime", .key = "min_uptime" },
     .{ .long = "restart-delay", .key = "restart_delay" },
     .{ .long = "exp-backoff-restart-delay", .key = "exp_backoff_restart_delay" },
-    .{ .long = "kill-timeout", .key = "kill_timeout" },
+    .{ .long = "kill-timeout", .short = 'k', .key = "kill_timeout" },
     .{ .long = "max-memory-restart", .key = "max_memory_restart" },
     .{ .long = "stop-exit-codes", .key = "stop_exit_codes" },
     .{ .long = "log-date-format", .key = "log_date_format" },
     .{ .long = "output", .short = 'o', .key = "out_file" },
     .{ .long = "error", .short = 'e', .key = "error_file" },
-    .{ .long = "log", .short = 'l', .key = "log_file" },
+    .{ .long = "log", .short = 'l', .key = "log_file", .kind = .optional_next },
     .{ .long = "pid", .short = 'p', .key = "pid_file" },
     .{ .long = "instances", .short = 'i', .key = "instances" },
     .{ .long = "time", .key = "time", .kind = .flag },
     .{ .long = "merge-logs", .key = "merge_logs", .kind = .flag },
     .{ .long = "disable-logs", .key = "disable_logs", .kind = .flag },
-    .{ .long = "watch", .short = 'w', .key = "watch", .kind = .optional },
+    .{ .long = "watch", .key = "watch", .kind = .optional },
+    .{ .long = "ext", .key = "ext" },
     .{ .long = "ignore-watch", .key = "ignore_watch" },
     .{ .long = "watch-delay", .key = "watch_delay" },
     .{ .long = "no-autorestart", .key = "autorestart", .kind = .negate },
@@ -152,6 +177,13 @@ const specs = [_]Spec{
     .{ .long = "instance-var", .key = "instance_var" },
     .{ .long = "cron", .short = 'c', .key = "cron_restart" },
     .{ .long = "cron-restart", .key = "cron_restart" },
+    .{ .long = "log-type", .key = "log_type" },
+    .{ .long = "filter-env", .key = "filter_env", .kind = .optional_next },
+    .{ .long = "no-autostart", .key = "autostart", .kind = .negate },
+    .{ .long = "no-treekill", .key = "treekill", .kind = .negate },
+    .{ .long = "uid", .key = "uid" },
+    .{ .long = "gid", .key = "gid" },
+    .{ .long = "execute-command", .short = 'x', .key = "execute_command", .kind = .flag },
     // Options of rtz itself rather than of an app.
     .{ .long = "env", .key = "@env" },
     .{ .long = "user", .short = 'u', .key = "@user" },
@@ -161,7 +193,26 @@ const specs = [_]Spec{
     .{ .long = "only", .key = "@only" },
     .{ .long = "lines", .key = "@lines" },
     .{ .long = "force", .short = 'f', .key = "@force", .kind = .flag },
-    .{ .long = "update-env", .key = "@update_env", .kind = .flag },
+    .{ .long = "update-env", .short = 'a', .key = "@update_env", .kind = .flag },
+    .{ .long = "write", .short = 'w', .key = "@write", .kind = .flag },
+    .{ .long = "attach", .key = "@attach", .kind = .flag },
+    .{ .long = "no-daemon", .key = "@no_daemon", .kind = .flag },
+    .{ .long = "sort", .key = "@sort" },
+    .{ .long = "mini-list", .short = 'm', .key = "@mini", .kind = .flag },
+    .{ .long = "no-color", .key = "@no_color", .kind = .flag },
+    // pm2 options for Node.js and PM2+ features rtz does not have; accepted
+    // so pm2 command lines keep working.
+    .{ .long = "parallel", .key = "@noop" },
+    .{ .long = "source-map-support", .key = "@noop", .kind = .flag },
+    .{ .long = "disable-source-map-support", .key = "@noop", .kind = .flag },
+    .{ .long = "no-vizion", .key = "@noop", .kind = .flag },
+    .{ .long = "no-pmx", .key = "@noop", .kind = .flag },
+    .{ .long = "no-automation", .key = "@noop", .kind = .flag },
+    .{ .long = "trace", .key = "@noop", .kind = .flag },
+    .{ .long = "disable-trace", .key = "@noop", .kind = .flag },
+    .{ .long = "v8", .key = "@noop", .kind = .flag },
+    .{ .long = "event-loop-inspector", .key = "@noop", .kind = .flag },
+    .{ .long = "deep-monitoring", .key = "@noop", .kind = .flag },
     .{ .long = "raw", .key = "@raw", .kind = .flag },
     .{ .long = "nostream", .key = "@nostream", .kind = .flag },
     .{ .long = "json", .key = "@json", .kind = .flag },
@@ -250,6 +301,18 @@ fn parseArgs(a: Allocator, args: []const []const u8) !Parsed {
             @intFromFloat(1000 * (std.fmt.parseFloat(f64, wd) catch return printErr("invalid --watch-delay {s}", .{wd})));
         try p.opts.put(a, "watch_delay", .{ .integer = @intCast(ms) });
     }
+    // --filter-env alone keeps only the base variables; with values it drops
+    // keys containing them; "false" keeps everything.
+    if (p.str("filter_env")) |v| {
+        if (std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "false")) {
+            try p.opts.put(a, "filter_env", .{ .bool = std.mem.eql(u8, v, "true") });
+        } else {
+            var arr: std.json.Array = .init(a);
+            var it = std.mem.tokenizeAny(u8, v, ", ");
+            while (it.next()) |item| try arr.append(.{ .string = item });
+            try p.opts.put(a, "filter_env", .{ .array = arr });
+        }
+    }
     // pm2 takes stop exit codes as a list.
     if (p.str("stop_exit_codes")) |codes| {
         var arr: std.json.Array = .init(a);
@@ -322,6 +385,8 @@ pub const Style = struct {
     const gray: Style = .{ .open = "\x1b[90m", .close = "\x1b[39m" };
     const green: Style = .{ .open = "\x1b[32m", .close = "\x1b[39m" };
     const red: Style = .{ .open = "\x1b[31m", .close = "\x1b[39m" };
+    const blue: Style = .{ .open = "\x1b[34m", .close = "\x1b[39m" };
+    const cyan: Style = .{ .open = "\x1b[36m", .close = "\x1b[39m" };
     const bold_gray: Style = .{ .open = "\x1b[1m\x1b[90m", .close = "\x1b[39m\x1b[22m" };
     const bold_cyan: Style = .{ .open = "\x1b[1m\x1b[36m", .close = "\x1b[39m\x1b[22m" };
     const bold_green: Style = .{ .open = "\x1b[1m\x1b[32m", .close = "\x1b[39m\x1b[22m" };
@@ -412,7 +477,9 @@ fn bytes(a: Allocator, n: i64) ![]const u8 {
 
 fn printList(a: Allocator, out: *Out, list: Value, env: *const std.process.Environ.Map) !void {
     const header = [_][]const u8{ "id", "name", "namespace", "mode", "pid", "uptime", "↺", "status", "cpu", "mem", "user", "watching" };
-    const items = if (list == .array) list.array.items else &.{};
+    const items: []Value = if (list == .array) list.array.items else &.{};
+    if (opts.mini) return printMini(a, out, items);
+    sortList(items, opts.sort orelse "name");
     if (items.len == 0) {
         try out.w().writeAll("No process found. Use `rtz start <script>` to start one.\n");
         return;
@@ -449,6 +516,72 @@ fn printList(a: Allocator, out: *Out, list: Value, env: *const std.process.Envir
         try rows.append(a, row);
     }
     try table(out.w(), &header, rows.items, color);
+}
+
+/// pm2's --sort field[:asc|desc]; unknown fields sort by name.
+fn sortList(items: []Value, spec: []const u8) void {
+    const SortBy = struct {
+        field: []const u8,
+        desc: bool,
+        fn key(cx: @This(), p: Value) union(enum) { s: []const u8, n: f64 } {
+            const e = field(p, "pm2_env");
+            const eq = std.mem.eql;
+            if (eq(u8, cx.field, "namespace")) return .{ .s = fstr(e, "namespace") };
+            if (eq(u8, cx.field, "status")) return .{ .s = fstr(e, "status") };
+            if (eq(u8, cx.field, "pid")) return .{ .n = @floatFromInt(fint(p, "pid")) };
+            if (eq(u8, cx.field, "id")) return .{ .n = @floatFromInt(fint(p, "pm_id")) };
+            if (eq(u8, cx.field, "memory")) return .{ .n = @floatFromInt(fint(field(p, "monit"), "memory")) };
+            if (eq(u8, cx.field, "uptime")) return .{ .n = @floatFromInt(fint(e, "pm_uptime")) };
+            if (eq(u8, cx.field, "cpu")) return .{ .n = switch (field(field(p, "monit"), "cpu")) {
+                .float => |f| f,
+                .integer => |i| @floatFromInt(i),
+                else => 0,
+            } };
+            return .{ .s = fstr(p, "name") };
+        }
+        fn less(cx: @This(), l: Value, r: Value) bool {
+            const kl = cx.key(l);
+            const kr = cx.key(r);
+            const order: std.math.Order = switch (kl) {
+                .s => |s| std.mem.order(u8, s, kr.s),
+                .n => |n| std.math.order(n, kr.n),
+            };
+            return order == @as(std.math.Order, if (cx.desc) .gt else .lt);
+        }
+    };
+    var it = std.mem.splitScalar(u8, spec, ':');
+    var f = it.first();
+    var lower: [16]u8 = undefined;
+    if (f.len <= lower.len) f = std.ascii.lowerString(&lower, f);
+    const known = [_][]const u8{ "name", "namespace", "pid", "id", "cpu", "memory", "uptime", "status" };
+    var ok = false;
+    for (known) |k| ok = ok or std.mem.eql(u8, k, f);
+    const cx: SortBy = if (ok) .{ .field = f, .desc = std.mem.eql(u8, it.rest(), "desc") } else .{ .field = "name", .desc = false };
+    std.sort.insertion(Value, items, cx, SortBy.less);
+}
+
+/// pm2's `ls -m`: one plain block per process.
+fn printMini(a: Allocator, out: *Out, items: []const Value) !void {
+    const now = sys.realtimeMs();
+    const w = out.w();
+    for (items) |p| {
+        const e = field(p, "pm2_env");
+        const status = fstr(e, "status");
+        const mode = fstr(e, "exec_mode");
+        try w.print("+--- {s}\n", .{fstr(p, "name")});
+        try w.print("namespace : {s}\n", .{fstr(e, "namespace")});
+        try w.print("version : N/A\n", .{});
+        try w.print("pid : {d}\n", .{fint(p, "pid")});
+        try w.print("pm2 id : {d}\n", .{fint(p, "pm_id")});
+        try w.print("status : {s}\n", .{status});
+        try w.print("mode : {s}\n", .{if (std.mem.endsWith(u8, mode, "_mode")) mode[0 .. mode.len - 5] else mode});
+        try w.print("restarted : {d}\n", .{fint(e, "restart_time")});
+        try w.print("uptime : {s}\n", .{if (std.mem.eql(u8, status, "online")) try since(a, now - fint(e, "pm_uptime")) else "0"});
+        try w.print("memory usage : {s}\n", .{try bytes(a, fint(field(p, "monit"), "memory"))});
+        try w.print("error log : {s}\n", .{fstr(e, "pm_err_log_path")});
+        try w.print("watching : {s}\n", .{if (field(e, "watch") == .bool and field(e, "watch").bool) "yes" else "no"});
+        try w.print("PID file : {s}\n\n", .{fstr(e, "pm_pid_path")});
+    }
 }
 
 fn printDescribe(a: Allocator, out: *Out, list: Value) !void {
@@ -561,20 +694,68 @@ const usage =
     \\  --max-restarts, --min-uptime, --restart-delay, --exp-backoff-restart-delay,
     \\  --kill-timeout, --max-memory-restart, --stop-exit-codes, --no-autorestart,
     \\  --time, --log-date-format, -o/--output, -e/--error, -l/--log, -p/--pid,
-    \\  --merge-logs, --disable-logs, --env, --only, -f/--force, -- <script args>
-    \\  --watch[=paths], --ignore-watch <patterns>, --watch-delay <secs|Nms>
+    \\  --merge-logs, --disable-logs, --log-type json, --env, --only, -f/--force,
+    \\  --no-autostart, --no-treekill, --filter-env [keys], --uid, --gid,
+    \\  -x/--execute-command, -w/--write, --attach, --no-daemon, -- <script args>
+    \\  --watch[=paths], --ext <exts>, --ignore-watch <patterns>, --watch-delay <secs|Nms>
     \\  -i/--instances <N|max|-N>, --wait-ready, --listen-timeout, --instance-var
     \\  -c/--cron/--cron-restart <pattern>  restart on a cron schedule ("0" turns it off)
     \\  (Node/Bun scripts with instances run in cluster mode; `reload` is rolling)
     \\
     \\Startup options: -u/--user <name>, --hp <home>, --service-name <name>, --wait-ip
     \\  (`stop --watch` stops watching; `restart --watch` starts it)
+    \\Restart and reload: -a/--update-env applies the shell's environment
+    \\List options: --sort <name|namespace|pid|id|cpu|memory|uptime|status>[:desc], -m/--mini-list
     \\
     \\Files live in $RTZ_HOME (default ~/.rtz).
     \\
 ;
 
 pub fn run(a: Allocator, argv: []const []const u8, env: *const std.process.Environ.Map) !void {
+    try runCommand(a, argv, env);
+    if (!opts.no_daemon and !(opts.attach and opts.n_acted > 0)) return;
+    const home = try paths.Home.init(a, env);
+    if (opts.no_daemon) {
+        // As pm2's --no-daemon: stream every app's logs until the daemon exits.
+        msg("[--no-daemon] Continue to stream logs", .{});
+        const pid = sys.readFileAlloc(a, home.pid_file, 64) catch "";
+        msg("[--no-daemon] Exit on target RTZ exit pid={s}", .{std.mem.trim(u8, pid, " \n")});
+        return streamLogs(a, home, null, "HH:mm:ss");
+    }
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (opts.acted[0..opts.n_acted], 0..) |id, i| w.print("{s}{d}", .{ if (i > 0) " " else "", id }) catch {};
+    msg("Log streaming apps id: {s}, exit with Ctrl-C", .{try Style.cyan.paint(a, sys.color, w.buffered())});
+    return streamLogs(a, home, opts.acted[0..opts.n_acted], null);
+}
+
+/// Streams new log lines of the apps with these pm_ids (all when null)
+/// until the daemon closes the connection.
+fn streamLogs(a: Allocator, home: paths.Home, ids: ?[]const i64, timestamp: ?[]const u8) !void {
+    var cl = (try connect(a, home, false)) orelse return;
+    _ = try cl.call("subscribe", .{});
+    var out: Out = .{ .aw = .init(a) };
+    while (try cl.readMessage()) |ev| {
+        if (!std.mem.eql(u8, fstr(ev, "event"), "log")) continue;
+        const id = fint(ev, "pm_id");
+        if (ids) |list| if (std.mem.findScalar(i64, list, id) == null) continue;
+        const name = fstr(ev, "name");
+        const is_err = std.mem.eql(u8, fstr(ev, "stream"), "err");
+        var data = fstr(ev, "data");
+        if (data.len > 0 and data[data.len - 1] == '\n') data = data[0 .. data.len - 1];
+        var it = std.mem.splitScalar(u8, data, '\n');
+        while (it.next()) |line| {
+            if (timestamp) |ts| {
+                try timefmt.format(out.w(), ts, timefmt.localParts(sys.realtimeMs()));
+                try out.w().writeByte(' ');
+            }
+            try writeLogLine(out.w(), false, id, name, name.len, line, .{ .color = sys.color }, is_err);
+        }
+        out.flush();
+    }
+}
+
+fn runCommand(a: Allocator, argv: []const []const u8, env: *const std.process.Environ.Map) !void {
     if (argv.len == 0 or std.mem.eql(u8, argv[0], "help") or std.mem.eql(u8, argv[0], "-h") or std.mem.eql(u8, argv[0], "--help")) {
         sys.writeAll(1, usage);
         return;
@@ -594,6 +775,11 @@ pub fn run(a: Allocator, argv: []const []const u8, env: *const std.process.Envir
     defer out.flush();
     const x: Ctx = .{ .a = a, .env = env, .home = home, .cwd = cwd, .p = try parseArgs(a, argv[1..]), .out = &out };
     const pos = x.p.positional.items;
+    if (x.p.has("@no_color")) sys.color = false;
+    opts.no_daemon = x.p.has("@no_daemon");
+    opts.attach = x.p.has("@attach");
+    opts.sort = x.p.str("@sort");
+    opts.mini = x.p.has("@mini");
 
     const eq = std.mem.eql;
     if (eq(u8, cmd, "start")) return cmdStart(x);
@@ -1031,12 +1217,37 @@ fn reportIds(action: []const u8, target: []const u8, list: Value) void {
     var w: std.Io.Writer = .fixed(&buf);
     for (list.array.items, 0..) |p, i| w.print("{s}{d}", .{ if (i > 0) ", " else "", fint(p, "pm_id") }) catch {};
     msg("Applying action {s} on app [{s}](ids: [ {s} ])", .{ action, target, w.buffered() });
-    for (list.array.items) |p| msg("[{s}]({d}) ✓", .{ fstr(p, "name"), fint(p, "pm_id") });
+    for (list.array.items) |p| {
+        msg("[{s}]({d}) ✓", .{ fstr(p, "name"), fint(p, "pm_id") });
+        opts.act(fint(p, "pm_id"));
+    }
     // As pm2: the cron still starts a stopped app.
     if (std.mem.eql(u8, action, "stopProcessId")) for (list.array.items) |p| {
         const cron = fstr(field(p, "pm2_env"), "cron_restart");
         if (cron.len > 0) config.warn("App {s} stopped but CRON RESTART is still UP {s}", .{ fstr(p, "name"), cron });
     };
+}
+
+/// Params of a restart or reload by name or id. With --update-env they carry
+/// the client's environment, which the daemon merges into the app's, and a
+/// --filter-env that replaces the one the app was started with.
+const RestartParams = struct { target: []const u8, watch: bool, update_env: ?Value = null, filter_env: ?Value = null };
+
+fn restartParams(x: Ctx, target: []const u8) !RestartParams {
+    var r: RestartParams = .{ .target = target, .watch = x.p.has("watch") };
+    if (!x.p.has("@update_env")) return r;
+    var env: ObjectMap = .empty;
+    var it = x.env.iterator();
+    while (it.next()) |e| try env.put(x.a, e.key_ptr.*, .{ .string = e.value_ptr.* });
+    r.update_env = .{ .object = env };
+    if (x.p.opts.get("filter_env") != null)
+        r.filter_env = (config.getFilterEnv(x.p.opts) catch return printErr("{s}", .{config.err_msg})) orelse .{ .bool = false };
+    return r;
+}
+
+/// Records the started processes for --attach.
+fn started(list: Value) void {
+    if (list == .array) for (list.array.items) |p| opts.act(fint(p, "pm_id"));
 }
 
 fn cmdStart(x: Ctx) !void {
@@ -1058,7 +1269,7 @@ fn cmdStart(x: Ctx) !void {
         const list = try cl.call("list", .{});
         const looks_like_script = std.mem.findScalar(u8, target, '/') != null or std.Io.Dir.path.extension(target).len > 0;
         if (isNumber(target) or (!looks_like_script and existsTarget(list, target))) {
-            const res = try cl.call("restart", .{ .target = target, .watch = x.p.has("watch") });
+            const res = try cl.call("restart", try restartParams(x, target));
             reportIds("restartProcessId", target, res);
             msg("Process successfully started", .{});
             continue;
@@ -1072,15 +1283,21 @@ fn cmdStart(x: Ctx) !void {
         if (managed) |p| {
             const status = fstr(field(p, "pm2_env"), "status");
             if (std.mem.eql(u8, status, "stopped") or std.mem.eql(u8, status, "stopping") or std.mem.eql(u8, status, "errored")) {
-                const res = try cl.call("restart", .{ .target = try x.a.print("{d}", .{fint(p, "pm_id")}), .watch = x.p.has("watch") });
+                const res = try cl.call("restart", try restartParams(x, try x.a.print("{d}", .{fint(p, "pm_id")})));
                 reportIds("restartProcessId", cfg.name, res);
                 msg("Process successfully started", .{});
                 continue;
             }
             if (!x.p.has("@force")) return printErr("Script already launched, add -f option to force re-execution", .{});
         }
+        if (x.p.has("@write")) {
+            // pm2's -w/--write: the resolved config as <name>-pm2.json.
+            const dst = try std.Io.Dir.path.join(x.a, &.{ x.env.get("PWD") orelse x.cwd, try x.a.print("{s}-pm2.json", .{cfg.name}) });
+            msg("Writing configuration to {s}", .{try Style.blue.paint(x.a, sys.color, dst)});
+            try sys.writeFileAtomic(x.a, dst, try std.json.Stringify.valueAlloc(x.a, cfg, .{ .whitespace = .indent_2 }));
+        }
         msg("Starting {s} in {s} ({d} instance{s})", .{ cfg.pm_exec_path, cfg.exec_mode, cfg.instances, if (cfg.instances > 1) "s" else "" });
-        _ = try cl.call("start", .{ .config = cfg });
+        started(try cl.call("start", .{ .config = cfg }));
         msg("Done.", .{});
     }
     if (!x.p.has("@silent")) try printList(x.a, x.out, try cl.call("list", .{}), x.env);
@@ -1133,7 +1350,7 @@ fn startConfig(x: Ctx, file: []const u8, action: []const u8) !void {
             reportIds(if (reload) "reloadProcessId" else "restartProcessId", cfg.name, res);
         } else {
             if (eq(u8, action, "restart") or eq(u8, action, "reload")) config.warn("Applications {s} not running, starting...", .{cfg.name});
-            _ = try cl.call("start", .{ .config = cfg });
+            started(try cl.call("start", .{ .config = cfg }));
             msg("App [{s}] launched ({d} instances)", .{ cfg.name, cfg.instances });
         }
     }
@@ -1150,8 +1367,15 @@ fn cmdAction(x: Ctx, method: []const u8, action: []const u8) !void {
             try startConfig(x, target, method);
             return;
         }
+        const restart = std.mem.eql(u8, method, "restart") or std.mem.eql(u8, method, "reload");
+        if (restart and x.p.str("@env") != null)
+            return printErr("Using --env [env] without passing the ecosystem.config.js does not work", .{});
+        if (restart and !x.p.has("@update_env")) {
+            try x.out.w().print("{s}\n", .{try Style.bold_blue.paint(x.a, sys.color, "Use --update-env to update environment variables")});
+            x.out.flush();
+        }
         // `stop --watch` stops watching; `restart --watch` starts watching.
-        const res = try cl.call(method, .{ .target = target, .watch = x.p.has("watch") });
+        const res = try cl.call(method, try restartParams(x, target));
         reportIds(action, target, res);
     }
     try printList(x.a, x.out, try cl.call("list", .{}), x.env);

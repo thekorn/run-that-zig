@@ -457,8 +457,7 @@ pub const Daemon = struct {
                     },
                     .stopping_old => if (p.old_pid > 0) {
                         dlog("Process with pid {d} still alive after {d}ms, sending it SIGKILL now...", .{ p.old_pid, p.cfg.kill_timeout });
-                        _ = c.kill(-p.old_pid, .KILL);
-                        _ = c.kill(p.old_pid, .KILL);
+                        signalApp(p, p.old_pid, .KILL);
                     },
                     .none => {},
                 }
@@ -479,8 +478,7 @@ pub const Daemon = struct {
                 p.kill_deadline = null;
                 if (p.pid > 0) {
                     dlog("Process with pid {d} still alive after {d}ms, sending it SIGKILL now...", .{ p.pid, p.cfg.kill_timeout });
-                    _ = c.kill(-p.pid, .KILL);
-                    _ = c.kill(p.pid, .KILL);
+                    signalApp(p, p.pid, .KILL);
                 }
             };
         }
@@ -778,7 +776,12 @@ pub const Daemon = struct {
             const listen_fd = if (shared_fd >= 0) c.fcntl(shared_fd, c.F.DUPFD, @as(c_int, 10)) else -1;
             if (msg_w >= 0) _ = c.dup2(msg_w, 3);
             if (listen_fd >= 0) _ = c.dup2(listen_fd, 4);
-            if (c.chdir(cwd.ptr) == 0) _ = c.execve(argv_z[0].?, argv_z, envp_z);
+            // --uid/--gid: drop root's groups, then the group, then the user.
+            const as_user = p.cfg.uid != null or p.cfg.gid != null;
+            if ((!as_user or setgroups(0, null) == 0) and
+                (if (p.cfg.gid) |g| c.setgid(g) == 0 else true) and
+                (if (p.cfg.uid) |u| c.setuid(u) == 0 else true) and
+                c.chdir(cwd.ptr) == 0) _ = c.execve(argv_z[0].?, argv_z, envp_z);
             const e: i32 = c._errno().*;
             _ = c.write(exec_pipe[1], @ptrCast(&e), @sizeOf(i32));
             c._exit(127);
@@ -834,8 +837,7 @@ pub const Daemon = struct {
         p.restart_at = null;
         // A stop during a reload ends it: the old process goes at once.
         if (p.old_pid > 0) {
-            _ = c.kill(-p.old_pid, .KILL);
-            _ = c.kill(p.old_pid, .KILL);
+            signalApp(p, p.old_pid, .KILL);
         }
         p.reload = .none;
         p.reload_deadline = null;
@@ -848,7 +850,7 @@ pub const Daemon = struct {
         dlog("Stopping app:{s} id:{d}", .{ p.cfg.name, p.pm_id });
         p.status = .stopping;
         const sig = sys.signalFromName(p.cfg.kill_signal) orelse .INT;
-        if (c.kill(-p.pid, sig) != 0) _ = c.kill(p.pid, sig);
+        signalApp(p, p.pid, sig);
         p.kill_deadline = sys.monotonicMs() + @as(i64, @intCast(p.cfg.kill_timeout));
     }
 
@@ -885,7 +887,7 @@ pub const Daemon = struct {
         for ([_]?[]const u8{ p.out_path, p.err_path, p.log_path, p.pid_path, d.home.root }) |q| {
             if (q) |path| quiet.append(a, path) catch return;
         }
-        p.watcher = watch.Watcher.create(d.gpa, p.cfg.pm_cwd, p.cfg.watch_paths, p.cfg.ignore_watch, quiet.items) catch |e| {
+        p.watcher = watch.Watcher.create(d.gpa, p.cfg.pm_cwd, p.cfg.watch_paths, p.cfg.ignore_watch, quiet.items, p.cfg.watch_ext) catch |e| {
             dlog("[Watch] Could not watch {s}: {s}", .{ p.cfg.name, @errorName(e) });
             return;
         };
@@ -1036,7 +1038,7 @@ pub const Daemon = struct {
             return;
         }
         const sig = sys.signalFromName(p.cfg.kill_signal) orelse .INT;
-        if (c.kill(-p.old_pid, sig) != 0) _ = c.kill(p.old_pid, sig);
+        signalApp(p, p.old_pid, sig);
         p.reload = .stopping_old;
         p.reload_deadline = sys.monotonicMs() + @as(i64, @intCast(p.cfg.kill_timeout));
     }
@@ -1111,7 +1113,25 @@ pub const Daemon = struct {
         const p = d.byId(s.pm_id) orelse return;
         d.openLogs(p);
         const fd = if (s.kind == .out) p.out_fd else p.err_fd;
-        if (p.cfg.log_date_format) |fmt| {
+        var json_buf: std.Io.Writer.Allocating = .init(d.gpa);
+        defer json_buf.deinit();
+        var line = data;
+        if (p.cfg.log_type != null and std.mem.eql(u8, p.cfg.log_type.?, "json")) {
+            // pm2's log_type json: one object per chunk of output.
+            var tb: [128]u8 = undefined;
+            const now = sys.realtimeMs();
+            const ts = if (p.cfg.log_date_format) |fmt| blk: {
+                var w: std.Io.Writer = .fixed(&tb);
+                timefmt.format(&w, fmt, timefmt.localParts(now)) catch {};
+                break :blk w.buffered();
+            } else timefmt.isoUtc(&tb, now);
+            var js: Stringify = .{ .writer = &json_buf.writer };
+            js.write(.{ .message = data, .timestamp = ts, .type = @tagName(s.kind), .process_id = p.pm_id, .app_name = p.cfg.name }) catch return;
+            json_buf.writer.writeByte('\n') catch return;
+            line = json_buf.written();
+            sys.writeAll(fd, line);
+            if (p.log_fd >= 0) sys.writeAll(p.log_fd, line);
+        } else if (p.cfg.log_date_format) |fmt| {
             var tsbuf: [128]u8 = undefined;
             var w: std.Io.Writer = .fixed(&tsbuf);
             timefmt.format(&w, fmt, timefmt.localParts(sys.realtimeMs())) catch {};
@@ -1149,7 +1169,7 @@ pub const Daemon = struct {
                 try js.objectField("data");
                 try js.write(e.data);
             }
-        }{ .p = p, .kind = @tagName(s.kind), .data = data });
+        }{ .p = p, .kind = @tagName(s.kind), .data = line });
     }
 
     fn publishProcess(d: *Daemon, p: *Proc, event: []const u8) void {
@@ -1429,6 +1449,12 @@ pub const Daemon = struct {
             if (req.params.get("config")) |cfg| {
                 for (ids) |id| if (d.byId(id)) |p| try d.setConfig(p, req.a, cfg);
             }
+            // --update-env: the client's environment, filtered as the app's
+            // was at start unless the client passes --filter-env.
+            if (req.params.get("update_env")) |ue| if (ue == .object) {
+                const filter = if (req.params.get("filter_env")) |f| (if (f == .null) null else f) else null;
+                for (ids) |id| if (d.byId(id)) |p| try updateEnv(p, ue.object, filter orelse p.cfg.filter_env);
+            };
             const rolling = eq(u8, m, "reload");
             for (ids) |id| if (d.byId(id)) |p| {
                 if (watch_flag) p.cfg.watch = true;
@@ -1493,7 +1519,8 @@ pub const Daemon = struct {
         var ids: std.ArrayList(u32) = .empty;
         for (0..n) |_| {
             const p = try d.addProc(req.a, cfg);
-            d.manualStart(p) catch |e| if (n == 1) return e;
+            // autostart: false adds the app stopped.
+            if (p.cfg.autostart) d.manualStart(p) catch |e| if (n == 1) return e;
             try ids.append(req.a, p.pm_id);
         }
         try d.writeProcs(js, ids.items);
@@ -1515,7 +1542,7 @@ pub const Daemon = struct {
             if (name != .string) continue;
             for (d.procs.items[0..before]) |p| if (std.mem.eql(u8, p.cfg.name, name.string)) continue :outer;
             const p = d.addProc(req.a, item) catch continue;
-            d.manualStart(p) catch {};
+            if (p.cfg.autostart) d.manualStart(p) catch {};
             try ids.append(req.a, p.pm_id);
         }
         try d.writeProcs(js, ids.items);
@@ -1647,6 +1674,16 @@ pub const Daemon = struct {
     }
 };
 
+/// Merges `env` into the app's environment, as pm2's restartProcessId does.
+fn updateEnv(p: *Proc, env: std.json.ObjectMap, filter: ?std.json.Value) !void {
+    const a = p.arena.allocator();
+    var it = env.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.* != .string or !app.keepsEnvKey(filter, e.key_ptr.*)) continue;
+        try p.cfg.env.map.put(a, try a.dupe(u8, e.key_ptr.*), try a.dupe(u8, e.value_ptr.string));
+    }
+}
+
 fn writeProc(js: *Stringify, p: *Proc) !void {
     try js.beginObject();
     try js.objectField("pid");
@@ -1700,6 +1737,14 @@ fn writeProc(js: *Stringify, p: *Proc) !void {
     try js.write(p.exit_code);
     try js.endObject();
     try js.endObject();
+}
+
+/// Signals an app's process group (pm2's treekill), or with treekill off
+/// only its main process. SIGKILL also goes to the main process directly,
+/// in case it left its group.
+fn signalApp(p: *const Proc, pid: c.pid_t, sig: c.SIG) void {
+    if (p.cfg.treekill and c.kill(-pid, sig) == 0 and sig != .KILL) return;
+    _ = c.kill(pid, sig);
 }
 
 fn isCluster(p: *const Proc) bool {
@@ -1758,4 +1803,5 @@ const ProcTaskInfo = extern struct {
     numrunning: i32,
     priority: i32,
 };
+extern "c" fn setgroups(size: if (builtin.os.tag == .linux) usize else c_int, list: ?[*]const c.gid_t) c_int;
 extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *anyopaque, buffersize: c_int) c_int;

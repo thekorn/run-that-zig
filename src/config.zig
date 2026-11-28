@@ -2,6 +2,7 @@
 //! `rtz start`) into the resolved AppConfig the daemon runs. This follows
 //! pm2's Common.prepareAppConf / verifyConfs / resolveInterpreter.
 const std = @import("std");
+const c = std.c;
 const sys = @import("sys.zig");
 const app = @import("app.zig");
 const paths = @import("paths.zig");
@@ -194,6 +195,11 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
         interp = found;
     }
 
+    // pm2's append_env_to_name: `--env production` runs "api-production".
+    if (ctx.env_name) |en| if (try getBool(obj, "append_env_to_name") orelse false) {
+        name = try a.print("{s}-{s}", .{ name.?, en });
+    };
+
     var cfg: app.AppConfig = .{
         .name = name.?,
         .pm_exec_path = exec_path,
@@ -214,6 +220,8 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
         if (std.mem.eql(u8, m, "fork") or std.mem.eql(u8, m, "fork_mode")) break :blk false;
         return invalid("exec_mode must be fork or cluster, not {s}", .{m});
     } else instances != null and js_runtime;
+    // -x / execute_command: always fork mode.
+    if (try getBool(obj, "execute_command") orelse false) cluster = false;
     if (cluster and !js_runtime) {
         warn("Cluster mode is only available for Node.js/Bun scripts ({s} runs with interpreter '{s}'), falling back to fork mode", .{ exec_path, interp });
         cluster = false;
@@ -245,6 +253,17 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
             try splitList(a, try scalarString(a, v) orelse return invalid("ignore_watch must be a string or a list", .{}));
     }
     if (try getNum(a, obj, "watch_delay", parseDuration)) |n| cfg.watch_delay = n;
+    // --ext js,json: only these files trigger a watch restart.
+    if (try getString(a, obj, &.{"ext"})) |s| {
+        const exts = try a.dupe([]const u8, try splitList(a, s));
+        for (exts) |*e| e.* = std.mem.trimStart(u8, e.*, ".");
+        cfg.watch_ext = exts;
+    }
+    if (try getBool(obj, "autostart")) |b| cfg.autostart = b;
+    if (try getBool(obj, "treekill")) |b| cfg.treekill = b;
+    cfg.log_type = try getString(a, obj, &.{"log_type"});
+    cfg.filter_env = try getFilterEnv(obj);
+    const user_home = try resolveUser(a, obj, &cfg);
 
     if (try getBool(obj, "autorestart")) |b| cfg.autorestart = b;
     if (try getNum(a, obj, "max_restarts", parseInt)) |n| cfg.max_restarts = std.math.cast(u32, n) orelse std.math.maxInt(u32);
@@ -301,17 +320,60 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
         cfg.pm_log_path = null;
     }
 
-    // Environment: the client's environment, then env, then env_<name>.
+    // Environment: the client's environment as filter_env allows, then env,
+    // then env_<name>.
     var it = ctx.env.iterator();
-    while (it.next()) |e| try cfg.env.map.put(a, e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| if (app.keepsEnvKey(cfg.filter_env, e.key_ptr.*)) try cfg.env.map.put(a, e.key_ptr.*, e.value_ptr.*);
     if (get(obj, &.{"env"})) |v| try putEnv(a, &cfg.env, v, "env");
     if (ctx.env_name) |en| {
         const key = try a.print("env_{s}", .{en});
         if (obj.get(key)) |v| try putEnv(a, &cfg.env, v, key) else warn("Environment [{s}] is not defined in process file", .{en});
     }
     if (try getString(a, obj, &.{"port"})) |port| try cfg.env.map.put(a, "PORT", port);
+    if (user_home) |h| try cfg.env.map.put(a, "HOME", h);
     try cfg.env.map.put(a, "RTZ_HOME", ctx.home.root);
     return cfg;
+}
+
+/// filter_env as pm2 accepts it, normalized: true, a key, or a non-empty list
+/// of substrings; false, "false" and [] mean none.
+pub fn getFilterEnv(obj: ObjectMap) Error!?Value {
+    const v = get(obj, &.{"filter_env"}) orelse return null;
+    switch (v) {
+        .bool => |b| return if (b) v else null,
+        .string => |s| return if (std.mem.eql(u8, s, "true")) .{ .bool = true } else if (s.len == 0 or std.mem.eql(u8, s, "false")) null else v,
+        .array => |arr| {
+            for (arr.items) |item| if (item != .string) return invalid("filter_env must hold strings", .{});
+            return if (arr.items.len > 0) v else null;
+        },
+        else => return invalid("filter_env must be a boolean, a string or a list of strings", .{}),
+    }
+}
+
+/// pm2's uid/gid (alias user) resolution: needs root, takes names or ids,
+/// and gives the app the user's home and, without gid, primary group.
+/// Returns the user's home directory.
+fn resolveUser(a: Allocator, obj: ObjectMap, cfg: *app.AppConfig) Error!?[]const u8 {
+    const user = try getString(a, obj, &.{ "uid", "user" });
+    const group = try getString(a, obj, &.{"gid"});
+    if (user == null and group == null) return null;
+    if (c.geteuid() != 0) return invalid("To use --uid and --gid please run rtz as root", .{});
+    var home: ?[]const u8 = null;
+    if (user) |u| {
+        const z = try sys.dupeZ(a, u);
+        const pw = (if (std.fmt.parseInt(c.uid_t, u, 10)) |id| c.getpwuid(id) else |_| c.getpwnam(z.ptr)) orelse
+            return invalid("User {s} cannot be found", .{u});
+        cfg.uid = pw.uid;
+        cfg.gid = pw.gid;
+        if (pw.dir) |d| home = try a.dupe(u8, std.mem.span(d));
+    }
+    if (group) |g| {
+        const z = try sys.dupeZ(a, g);
+        const gr = (if (std.fmt.parseInt(c.gid_t, g, 10)) |id| c.getgrgid(id) else |_| c.getgrnam(z.ptr)) orelse
+            return invalid("Group {s} cannot be found", .{g});
+        cfg.gid = gr.gid;
+    }
+    return home;
 }
 
 fn getInstances(a: Allocator, obj: ObjectMap) Error!?i64 {

@@ -84,7 +84,37 @@ with `node`), and use pm2's keys: `script`, `args`, `interpreter`, `interpreter_
 `max_memory_restart`, `stop_exit_codes`, `time`, `log_date_format`,
 `out_file`, `error_file`, `log_file`, `pid_file`, `merge_logs`, `disable_logs`,
 `watch`, `ignore_watch`, `watch_delay`, `cron_restart`, `instances`, `exec_mode`,
-`instance_var`, `increment_var`, `wait_ready`, `listen_timeout`.
+`instance_var`, `increment_var`, `wait_ready`, `listen_timeout`, `log_type`,
+`autostart`, `treekill`, `filter_env`, `uid` (alias `user`), `gid`,
+`append_env_to_name`, `execute_command`.
+
+An app gets the environment of the shell that starts it, then `env`, then
+`env_<name>` with `--env <name>`. As in pm2, `restart` and `reload` by name or
+id keep the app's environment and say `Use --update-env to update environment
+variables`; with `-a`/`--update-env` the shell's current environment is merged
+in. `--env` there needs an ecosystem file, which always applies its env.
+`filter_env` (`--filter-env [keys]`) limits what the app inherits from the
+shell, at start and on `--update-env`: `true` (the flag alone) keeps only
+`PATH`, `HOME`, `USER`, `LANG`, the `LC_*` variables and a few others, a
+string drops that key, and a list drops every key containing one of its
+entries.
+
+Other start options from pm2: `--no-autostart` adds the app stopped,
+`--no-treekill` stops only the main process instead of its process group,
+`--log-type json` writes each chunk of output to the log files as a JSON
+object (`message`, `timestamp`, `type`, `process_id`, `app_name`),
+`--uid`/`--gid` run the app as another user (rtz must run as root; `HOME`
+becomes that user's), `-x`/`--execute-command` forces fork mode,
+`-w`/`--write` saves the resolved config as `<name>-pm2.json`, `--attach`
+streams the logs of the apps a command acted on, and `--no-daemon` starts
+the daemon attached to the terminal (if none runs) and then streams every
+app's logs until it exits; Ctrl-C stops both. Its own log still goes to
+`rtz.log`. pm2's Node.js and PM2+ switches (`--no-vizion`, `--no-pmx`,
+`--source-map-support`, `--trace`, `--v8`, `--parallel`, ...) are accepted
+and ignored. `rtz ls --sort <field>[:desc]` sorts by `name` (the default),
+`namespace`, `pid`, `id`, `cpu`, `memory`, `uptime` or `status`, and
+`rtz ls -m` prints pm2's compact list. Unlike pm2, `rtz ls` does not switch
+to the compact list when stdout is not a terminal.
 
 YAML is read by rtz's own parser, with the types js-yaml (pm2's parser) gives
 plain values: `true`/`false`, `null`/`~`, integers and floats; anything else,
@@ -231,6 +261,9 @@ in config files, seconds or `Nms` with `--watch-delay`). As in pm2:
 - Without `ignore_watch`, dotfiles and `node_modules` are ignored. With it,
   only its patterns are: a name like `logs` matches any path segment, and a
   glob like `build/*.o` or `**/*.tmp` matches the path relative to `cwd`.
+- `--ext js,json` restarts only on changes to files with those extensions.
+  pm2 implements it by ignoring the other files that exist at start; rtz
+  checks each change, so new files are filtered too.
 - A plain `rtz stop` keeps watching, so the next change starts the app again.
   `rtz stop --watch` stops watching; `rtz restart --watch` starts it.
 

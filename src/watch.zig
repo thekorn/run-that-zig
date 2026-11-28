@@ -35,14 +35,16 @@ pub const Watcher = struct {
     ignore: ?[]const []const u8,
     /// Absolute files whose changes never count, such as the app's logs.
     quiet: []const []const u8,
+    /// Extensions, without the dot, that count as changes; empty means all.
+    exts: []const []const u8 = &.{},
     last_change: std.ArrayList(u8) = .empty,
 
-    pub fn create(gpa: Allocator, base: []const u8, roots: []const []const u8, ignore: ?[]const []const u8, quiet: []const []const u8) !*Watcher {
+    pub fn create(gpa: Allocator, base: []const u8, roots: []const []const u8, ignore: ?[]const []const u8, quiet: []const []const u8, exts: []const []const u8) !*Watcher {
         const fd = if (darwin) c.kqueue() else c.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
         if (fd < 0) return error.SysCall;
         if (darwin) sys.setCloexec(fd);
         const w = try gpa.create(Watcher);
-        w.* = .{ .arena = .init(gpa), .fd = fd, .base = base, .ignore = ignore, .quiet = quiet };
+        w.* = .{ .arena = .init(gpa), .fd = fd, .base = base, .ignore = ignore, .quiet = quiet, .exts = exts };
         errdefer w.destroy(gpa);
         for (if (roots.len > 0) roots else &.{base}) |root| try w.addTree(root);
         if (w.paths.count() == 0) return error.NothingToWatch;
@@ -69,6 +71,16 @@ pub const Watcher = struct {
     fn ignored(w: *Watcher, abs: []const u8) bool {
         for (w.quiet) |q| if (std.mem.eql(u8, q, abs)) return true;
         return isIgnored(w.relative(abs), w.ignore);
+    }
+
+    /// Whether a change to `abs` counts under --ext: a file with one of the
+    /// extensions, or anything when no extensions are set.
+    fn counts(w: *Watcher, abs: []const u8) bool {
+        if (w.exts.len == 0) return true;
+        const ext = std.Io.Dir.path.extension(abs);
+        if (ext.len < 2) return false;
+        for (w.exts) |e| if (std.mem.eql(u8, e, ext[1..])) return true;
+        return false;
     }
 
     /// Watches `path` and, if it is a directory, everything below it that is
@@ -125,7 +137,7 @@ pub const Watcher = struct {
                 if (ev.mask & linux.IN.ISDIR != 0 and ev.mask & (linux.IN.CREATE | linux.IN.MOVED_TO) != 0) {
                     w.addTree(abs) catch {};
                 }
-                if (changed == null) {
+                if (changed == null and w.counts(abs)) {
                     w.last_change.clearRetainingCapacity();
                     w.last_change.appendSlice(w.arena.allocator(), w.relative(abs)) catch {};
                     changed = w.last_change.items;
@@ -200,7 +212,7 @@ pub const Watcher = struct {
             }
             try names.put(a, try a.dupe(u8, name), w.scan);
             if (w.ignored(child)) continue;
-            if (changed == null) changed = child;
+            if (changed == null and w.counts(child)) changed = child;
             if (ent.type == c.DT.DIR or ent.type == c.DT.REG or ent.type == c.DT.UNKNOWN) try todo.append(a, child);
         }
         var i = names.count();
@@ -209,7 +221,7 @@ pub const Watcher = struct {
             if (names.values()[i] == w.scan) continue;
             const child = try a.print("{s}/{s}", .{ path, names.keys()[i] });
             names.swapRemoveAt(i);
-            if (changed == null and !w.ignored(child)) changed = child;
+            if (changed == null and !w.ignored(child) and w.counts(child)) changed = child;
         }
         for (todo.items) |child| try w.addTreeKqueue(child);
         return changed;
@@ -237,7 +249,7 @@ pub const Watcher = struct {
                     // Editors save by renaming a new file over the old one.
                     if (sys.exists(path)) w.addTreeKqueue(path) catch {};
                 }
-                if (changed == null) if (hit) |h| {
+                if (changed == null) if (hit) |h| if (w.counts(h)) {
                     w.last_change.clearRetainingCapacity();
                     w.last_change.appendSlice(w.arena.allocator(), w.relative(h)) catch {};
                     changed = w.last_change.items;
@@ -343,7 +355,7 @@ test "watcher reports changes recursively and skips ignored paths" {
     const log = try gpa.print("{s}/out.log", .{dir});
     defer gpa.free(log);
 
-    const w = try Watcher.create(gpa, dir, &.{}, null, &.{log});
+    const w = try Watcher.create(gpa, dir, &.{}, null, &.{log}, &.{});
     defer w.destroy(gpa);
     try std.testing.expect(w.drain() == null);
 
@@ -361,6 +373,15 @@ test "watcher reports changes recursively and skips ignored paths" {
     try std.testing.expectEqualStrings("src/new", w.drain().?);
     try touch(gpa, "{s}/src/new/deep.js", dir);
     try std.testing.expectEqualStrings("src/new/deep.js", w.drain().?);
+
+    // --ext json: other files and new directories do not count.
+    const only = try Watcher.create(gpa, dir, &.{}, null, &.{}, &.{"json"});
+    defer only.destroy(gpa);
+    try touch(gpa, "{s}/src/app.js", dir);
+    try sys.mkdirP(gpa, try cleanup.allocator().print("{s}/src/other", .{dir}));
+    try std.testing.expect(only.drain() == null);
+    try touch(gpa, "{s}/src/new/conf.json", dir);
+    try std.testing.expectEqualStrings("src/new/conf.json", only.drain().?);
 }
 
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;

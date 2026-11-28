@@ -460,6 +460,100 @@ fi
 check "unsupported init systems are named" "1" sh -c "\"$RTZ\" startup smf 2>&1 | grep -c 'smf is not supported'"
 check "resurrect without a dump still succeeds, as pm2" "0 1" sh -c "out=\$(RTZ_HOME=\"$RTZ_HOME/nodump\" \"$RTZ\" resurrect 2>&1); echo \$? \$(echo \"\$out\" | grep -c 'No processes saved'); RTZ_HOME=\"$RTZ_HOME/nodump\" \"$RTZ\" kill >/dev/null"
 
+# --- start options ---------------------------------------------------------
+cat > envy.sh <<'EOF'
+#!/bin/sh
+echo "FOO=$FOO SECRET_TOKEN=${SECRET_TOKEN-unset}"
+sleep 1000
+EOF
+cat > tree.sh <<'EOF'
+#!/bin/sh
+sleep 4242 &
+echo started
+wait
+EOF
+cat > ticker.sh <<'EOF'
+#!/bin/sh
+while true; do echo tick; sleep 0.2; done
+EOF
+chmod +x envy.sh tree.sh ticker.sh
+envval() { field ".[] | select(.name==\"$1\") | .pm2_env.env.$2 // \"unset\""; }
+wait_log() { for _ in $(seq 30); do grep -q "$2" "$1" 2>/dev/null && return; sleep 0.1; done; }
+FOO=1 rtz start envy.sh --name envy >/dev/null
+check "restart without --update-env says how to update the env" "Use --update-env to update environment variables" sh -c "FOO=2 \"$RTZ\" restart envy | head -1"
+check "restart without --update-env keeps the env" "1" envval envy FOO
+FOO=3 rtz restart envy --update-env >/dev/null
+check "restart --update-env applies the shell's env" "3" envval envy FOO
+wait_log "$RTZ_HOME/logs/envy-out.log" "FOO=3"
+check "the restarted app sees the new env" "1" grep -c "FOO=3" "$RTZ_HOME/logs/envy-out.log"
+FOO=4 SECRET_TOKEN=t rtz restart envy -a --filter-env TOKEN >/dev/null
+check "-a with --filter-env drops keys on update" "4 unset" sh -c "echo \$(\"$RTZ\" jlist | jq -r '.[] | select(.name==\"envy\") | .pm2_env.env | \"\\(.FOO) \\(.SECRET_TOKEN // \"unset\")\"')"
+check "--env needs an ecosystem file" "[RTZ][ERROR] Using --env [env] without passing the ecosystem.config.js does not work" sh -c "\"$RTZ\" restart envy --env production 2>&1 >/dev/null"
+SECRET_TOKEN=s FOO=1 rtz start envy.sh --name filtered --filter-env TOKEN >/dev/null
+check "--filter-env <key> drops matching keys at start" "1 unset" sh -c "echo \$(\"$RTZ\" jlist | jq -r '.[] | select(.name==\"filtered\") | .pm2_env.env | \"\\(.FOO) \\(.SECRET_TOKEN // \"unset\")\"')"
+SECRET_TOKEN=u rtz restart filtered -a >/dev/null
+check "--update-env reuses the app's filter_env" "unset" envval filtered SECRET_TOKEN
+FOO=1 rtz start envy.sh --name based --filter-env >/dev/null
+check "--filter-env alone keeps only the base variables" "unset true" sh -c "echo \$(\"$RTZ\" jlist | jq -r '.[] | select(.name==\"based\") | .pm2_env.env | \"\\(.FOO // \"unset\") \\(has(\"PATH\"))\"')"
+rtz start envy.sh --name later --no-autostart -k 500 >/dev/null
+check "--no-autostart adds the app stopped" "stopped 0" sh -c "echo \$(\"$RTZ\" jlist | jq -r '.[] | select(.name==\"later\") | \"\\(.pm2_env.status) \\(.pid)\"')"
+check "-k sets kill_timeout" "500" field '.[] | select(.name=="later") | .pm2_env.kill_timeout'
+rtz start later >/dev/null
+wait_for "a stopped app added with --no-autostart starts on start" '.[] | select(.name=="later") | .pm2_env.status' online
+PM2_KILL_SIGNAL=SIGTERM rtz start tree.sh --name tree -o tree.log >/dev/null
+wait_log tree.log started
+rtz stop tree >/dev/null
+check "stop kills the app's children (treekill)" "0" sh -c "pgrep -f 'sleep 424[2]' | wc -l | tr -d ' '"
+rtz delete tree >/dev/null
+rm -f tree.log
+PM2_KILL_SIGNAL=SIGTERM rtz start tree.sh --name tree --no-treekill -o tree.log >/dev/null
+wait_log tree.log started
+rtz stop tree >/dev/null
+check "--no-treekill only stops the main process" "1" sh -c "pgrep -f 'sleep 424[2]' | wc -l | tr -d ' '"
+pkill -f 'sleep 424[2]'
+rtz start envy.sh --name jsonlog --log-type json >/dev/null
+wait_log "$RTZ_HOME/logs/jsonlog-out.log" FOO
+check "--log-type json writes pm2's log objects" "jsonlog out true true" sh -c "jq -r '\"\\(.app_name) \\(.type) \\(.message | test(\"^FOO=\")) \\(.timestamp | test(\"Z$\"))\"' \"$RTZ_HOME/logs/jsonlog-out.log\""
+mkdir -p extd
+rtz start "$WORK/envy.sh" --name exty --cwd extd --watch --ext json -o /dev/null >/dev/null
+wait_for "exty online" '.[] | select(.name=="exty") | .pm2_env.status' online
+touch extd/a.js; sleep 1
+check "--ext ignores other files" "0" field '.[] | select(.name=="exty") | .pm2_env.restart_time'
+touch extd/b.json
+wait_for "--ext restarts on matching files" '.[] | select(.name=="exty") | .pm2_env.restart_time' 1 3
+rtz start envy.sh --name written -w >/dev/null
+check "-w writes the config to <name>-pm2.json" "written" jq -r .name written-pm2.json
+rtz start envy.sh --name noop --no-vizion --no-pmx --source-map-support --parallel 2 >/dev/null
+wait_for "pm2's Node.js-only options are accepted" '.[] | select(.name=="noop") | .pm2_env.status' online
+check "ls sorts by name by default" "$(field '[.[].name] | sort | .[0]')" sh -c "\"$RTZ\" ls | awk -F'│' 'NR==4 {gsub(/^ +| +$/, \"\", \$3); print \$3}'"
+check "ls --sort id:desc" "$(field '[.[].pm_id] | max')" sh -c "\"$RTZ\" ls --sort id:desc | awk -F'│' 'NR==4 {gsub(/ /, \"\", \$2); print \$2}'"
+check "ls -m prints a block per process" "$(field 'length')" sh -c "\"$RTZ\" ls -m | grep -c '^+--- '"
+check "ls -m shows pm2's fields" "namespace : default" sh -c "\"$RTZ\" ls -m | grep -A1 '^+--- envy\$' | tail -1"
+check "--no-color turns colors off" "0" sh -c "env -u NO_COLOR FORCE_COLOR=1 \"$RTZ\" ls --no-color | grep -c \$(printf '\\033')"
+timeout 2 "$RTZ" start ticker.sh --name att --attach > att.txt 2>&1
+check "--attach streams the started app's logs" "1 yes" sh -c "echo \$(grep -c 'Log streaming apps id: [0-9]' att.txt) \$(grep -qE '^[0-9]+\\|att \\| tick' att.txt && echo yes)"
+ND="$RTZ_HOME/nd"
+RTZ_HOME="$ND" timeout 3 "$RTZ" start "$WORK/ticker.sh" --name nd --no-daemon > nd.txt 2>&1
+check "--no-daemon streams logs after the command" "1 yes" sh -c "echo \$(grep -c 'Continue to stream logs' nd.txt) \$(grep -qE '^[0-9:]{8} [0-9]+\\|nd \\| tick' nd.txt && echo yes)"
+for _ in $(seq 50); do [[ -S "$ND/rtz.sock" ]] || break; sleep 0.1; done
+[[ -S "$ND/rtz.sock" ]] && fail "the --no-daemon daemon exits with its client" || pass "the --no-daemon daemon exits with its client"
+RTZ_HOME="$ND" "$RTZ" kill >/dev/null 2>&1
+if [[ $(id -u) != 0 ]]; then
+  check "--uid needs root" "[RTZ][ERROR] To use --uid and --gid please run rtz as root" sh -c "\"$RTZ\" start /bin/sleep --uid nobody -- 100 2>&1 >/dev/null"
+fi
+if [[ $(id -u) != 0 ]] && sudo -n true 2>/dev/null; then
+  RH="$RTZ_HOME/root"
+  sroot() { sudo -n env RTZ_HOME="$RH" "$RTZ" "$@"; }
+  sroot start /bin/sleep --name asnobody --uid nobody --cwd / -- 1000 >/dev/null
+  pid=$(sroot jlist | jq -r '.[] | select(.name=="asnobody") | .pid')
+  check "--uid runs the app as that user and group" "nobody $(id -gn nobody)" sh -c "echo \$(ps -o user=,group= -p $pid)"
+  check "--uid sets the user's HOME" "$(getent passwd nobody | cut -d: -f6)" sh -c "sudo -n env RTZ_HOME=\"$RH\" \"$RTZ\" jlist | jq -r '.[] | select(.name==\"asnobody\") | .pm2_env.env.HOME'"
+  check "an unknown --uid fails" "[RTZ][ERROR] User no-such-user-xyz cannot be found" sh -c "sudo -n env RTZ_HOME=\"$RH\" \"$RTZ\" start /bin/sleep --uid no-such-user-xyz -- 1 2>&1 >/dev/null"
+  sroot kill >/dev/null 2>&1
+  sudo -n rm -rf "$RH"
+fi
+for app in envy filtered based later tree jsonlog exty written noop att; do rtz delete $app >/dev/null; done
+
 # --- daemon survives SIGTERM gracefully ------------------------------------
 dpid=$(cat "$RTZ_HOME/rtz.pid")
 apppid=$(field '.[] | select(.name=="eco-b") | .pid')
