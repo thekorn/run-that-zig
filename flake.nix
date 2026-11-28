@@ -32,6 +32,7 @@
             pkgs.zls_0_17
           ]
           ++ import ./nix/dev-packages.nix { inherit pkgs; };
+          shellHook = import ./nix/darwin-sdk-hook.nix { inherit pkgs; };
         };
       });
 

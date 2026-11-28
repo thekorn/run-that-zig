@@ -1,6 +1,9 @@
 { pkgs, ... }:
 
 {
+  # Lets Zig find the macOS SDK; shared with the flake's devShell.
+  enterShell = import ./nix/darwin-sdk-hook.nix { inherit pkgs; };
+
   # Zig 0.17.1 from nixpkgs (zig_0_17), pinned by devenv.lock. ZLS comes with it.
   languages.zig = {
     enable = true;
