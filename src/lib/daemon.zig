@@ -146,6 +146,8 @@ pub const Daemon = struct {
     /// Instances inherit them, so a port stays open across reloads.
     listeners: std.ArrayList(Listener) = .empty,
     next_id: u32 = 0,
+    /// Wall-clock start, for `rtz report`.
+    started_at: i64 = 0,
     next_conn_id: u64 = 1,
     listen_fd: c.fd_t = -1,
     sig_read_fd: c.fd_t = -1,
@@ -1371,6 +1373,23 @@ pub const Daemon = struct {
     fn dispatch(d: *Daemon, conn: *Conn, req: Req, js: *Stringify) !Outcome {
         const m = req.method;
         const eq = std.mem.eql;
+        if (eq(u8, m, "getReport")) {
+            // pm2's getReport: who and what the daemon runs as.
+            var exe_buf: [4096]u8 = undefined;
+            const exe = sys.selfExe(&exe_buf) catch "";
+            const pw = c.getpwuid(c.geteuid());
+            try js.write(.{
+                .version = version,
+                .path = exe,
+                .argv = .{ exe, "__daemon" },
+                .user = if (pw) |u| (if (u.name) |n| std.mem.span(n) else "") else "",
+                .uid = c.geteuid(),
+                .gid = c.getegid(),
+                .pid = c.getpid(),
+                .started_at = d.started_at,
+            });
+            return .replied;
+        }
         if (eq(u8, m, "ping")) {
             try js.beginObject();
             try js.objectField("pid");
@@ -1790,7 +1809,7 @@ test idSuffix {
 /// Runs the daemon in the foreground until it is killed. The client starts it
 /// detached, with stdout and stderr appended to RTZ_HOME/rtz.log.
 pub fn run(gpa: Allocator, home: paths.Home) !void {
-    var d: Daemon = .{ .gpa = gpa, .home = home, .rotator = .init(gpa) };
+    var d: Daemon = .{ .gpa = gpa, .home = home, .rotator = .init(gpa), .started_at = sys.realtimeMs() };
     try d.setup();
     dlog("===============================================================================", .{});
     dlog("--- New RTZ Daemon started (pid {d}, home {s})", .{ c.getpid(), home.root });

@@ -613,6 +613,18 @@ for app in static-page-server-18911 spa static-page-server-18913 static-page-ser
 check "deleting a server frees its port" "000" sh -c "curl -s -o /dev/null -w '%{http_code}' -m 2 localhost:18911/"
 rm -rf site b.txt
 
+# --- report / slist ---------------------------------------------------------
+rtz report > report.txt 2>&1
+check "report has pm2's sections" "RTZ report Daemon CLI System info RTZ list Daemon logs" sh -c "grep -oE '^--- [A-Za-z ]+ -' report.txt | sed -E 's/^--- | -\$//g' | paste -sd' ' -"
+check "report shows the daemon's pid" "$(cat "$RTZ_HOME/rtz.pid")" sh -c "grep '^pid ' report.txt | awk '{print \$3}'"
+check "report fences the report and tails the daemon log" "2 yes" sh -c "echo \$(grep -cxF '\`\`\`' report.txt) \$(grep -q '^RTZ        | ' report.txt && echo yes)"
+rm -f report.txt
+if [[ $(uname) == Linux ]]; then
+  check "slist reports pm2's metrics" "CPU Usage RAM Total Disk Reads fs:use:/" sh -c "\"$RTZ\" slist | grep -oE \"^  '(CPU Usage|RAM Total|Disk Reads|fs:use:/)'\" | tr -d \"'\" | sed 's/^  //' | paste -sd' ' -"
+  check "slist RAM Total matches /proc/meminfo" "$(( $(awk '/^MemTotal/ {print $2}' /proc/meminfo) * 1024 ))" sh -c "\"$RTZ\" slist | grep \"'RAM Total'\" | sed -E 's/.*value: ([0-9]+).*/\\1/'"
+  check "slist --tree prints a tree" "└─ historic: true" sh -c "\"$RTZ\" slist --tree | grep -m1 -oE '└─ historic: true'"
+fi
+
 # --- daemon survives SIGTERM gracefully ------------------------------------
 dpid=$(cat "$RTZ_HOME/rtz.pid")
 apppid=$(field '.[] | select(.name=="eco-b") | .pid')

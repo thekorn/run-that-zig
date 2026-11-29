@@ -15,5 +15,6 @@ pub fn main(init: std.process.Init) !void {
 test {
     _ = @import("monit.zig");
     _ = @import("serve.zig");
+    _ = @import("sysmetrics.zig");
     _ = cli;
 }

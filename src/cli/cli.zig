@@ -14,6 +14,7 @@ const modconf = lib.modconf;
 const logrotate = lib.logrotate;
 const startup = lib.startup;
 const serve = @import("serve.zig");
+const sysmetrics = @import("sysmetrics.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -204,6 +205,7 @@ const specs = [_]Spec{
     .{ .long = "sort", .key = "@sort" },
     .{ .long = "mini-list", .short = 'm', .key = "@mini", .kind = .flag },
     .{ .long = "no-color", .key = "@no_color", .kind = .flag },
+    .{ .long = "tree", .short = 't', .key = "@tree", .kind = .flag },
     // rtz serve
     .{ .long = "spa", .key = "@spa", .kind = .flag },
     .{ .long = "ftp", .key = "@ftp", .kind = .flag },
@@ -728,6 +730,8 @@ const usage =
     \\  env <id>                           print a process's environment
     \\  serve|expose [path] [port]          serve a directory over http (--port, --spa, --ftp,
     \\                                     --basic-auth-username, --basic-auth-password)
+    \\  report                             print a report to paste in an issue
+    \\  slist|sysinfos [-t|--tree]         print the host's metrics
     \\  ecosystem|init [simple]            write a sample ecosystem.config.js here
     \\  startup [systemd|openrc|launchd]   run `rtz resurrect` at boot
     \\  unstartup [systemd|openrc|launchd] remove the boot script
@@ -937,6 +941,15 @@ fn runCommand(a: Allocator, argv: []const []const u8, env: *const std.process.En
         return printErr("Modules with id {s} not found", .{pos[0]});
     }
     if (eq(u8, cmd, "serve") or eq(u8, cmd, "expose")) return cmdServe(x);
+    if (eq(u8, cmd, "report")) return cmdReport(x, argv);
+    if (eq(u8, cmd, "slist") or eq(u8, cmd, "sysinfos")) {
+        const metrics = try sysmetrics.collect(a, env);
+        if (x.p.has("@tree")) {
+            try sysmetrics.writeTree(out.w(), metrics);
+        } else try sysmetrics.writeInspect(out.w(), metrics);
+        try out.w().writeByte('\n');
+        return;
+    }
     if (eq(u8, cmd, "ecosystem") or eq(u8, cmd, "init")) {
         // pm2's generateSample: overwrites ecosystem.config.js in $PWD.
         const simple = pos.len > 0 and eq(u8, pos[0], "simple");
@@ -1458,6 +1471,113 @@ fn cmdServe(x: Ctx) !void {
     }
     msg("Serving {s} on port {s}", .{ dir, port });
     if (!x.p.has("@silent")) try printList(x.a, x.out, try cl.call("list", .{}), x.env);
+}
+
+/// pm2's report: daemon, client and system facts, the process list and the
+/// end of the daemon log, between ``` fences for a GitHub issue.
+fn cmdReport(x: Ctx, argv: []const []const u8) !void {
+    const a = x.a;
+    const color = sys.color;
+    const w = x.out.w();
+    var cl = try x.client();
+    const rep = cl.call("getReport", .{}) catch null;
+    var tb: [64]u8 = undefined;
+    try w.writeAll("\n\n\n```\n");
+    try fmtTitle(w, "RTZ report");
+    try fmtField(w, "Date", timefmt.isoUtc(&tb, sys.realtimeMs()));
+    try w.writeAll(fmt_sep ++ "\n");
+    if (rep) |r| {
+        try fmtTitle(w, try Style.bold_blue.paint(a, color, "Daemon"));
+        try fmtField(w, "rtzd version", fstr(r, "version"));
+        try fmtField(w, "rtz path", fstr(r, "path"));
+        try fmtField(w, "argv", try jsArray(a, field(r, "argv")));
+        try fmtField(w, "user", fstr(r, "user"));
+        try fmtField(w, "uid", try a.print("{d}", .{fint(r, "uid")}));
+        try fmtField(w, "gid", try a.print("{d}", .{fint(r, "gid")}));
+        try fmtField(w, "pid", try a.print("{d}", .{fint(r, "pid")}));
+        try fmtField(w, "uptime", try a.print("{d}min", .{@divFloor(sys.realtimeMs() - fint(r, "started_at"), 60_000)}));
+    }
+    try w.writeAll(fmt_sep ++ "\n");
+    try fmtTitle(w, try Style.bold_blue.paint(a, color, "CLI"));
+    var exe_buf: [4096]u8 = undefined;
+    const exe = try sys.selfExe(&exe_buf);
+    try fmtField(w, "local rtz", daemon.version);
+    try fmtField(w, "rtz path", exe);
+    var args: std.json.Array = .init(a);
+    try args.append(.{ .string = exe });
+    for (argv) |s| try args.append(.{ .string = s });
+    try fmtField(w, "argv", try jsArray(a, .{ .array = args }));
+    try fmtField(w, "user", x.env.get("USER") orelse x.env.get("LNAME") orelse x.env.get("USERNAME") orelse "");
+    try fmtField(w, "uid", try a.print("{d}", .{c.geteuid()}));
+    try fmtField(w, "gid", try a.print("{d}", .{c.getegid()}));
+    try w.writeAll(fmt_sep ++ "\n");
+    try fmtTitle(w, try Style.bold_blue.paint(a, color, "System info"));
+    var uts: c.utsname = undefined;
+    _ = c.uname(&uts);
+    const machine = std.mem.sliceTo(&uts.machine, 0);
+    try fmtField(w, "arch", if (std.mem.eql(u8, machine, "x86_64")) "x64" else if (std.mem.eql(u8, machine, "aarch64")) "arm64" else machine);
+    try fmtField(w, "platform", @tagName(@import("builtin").os.tag));
+    try fmtField(w, "type", std.mem.sliceTo(&uts.sysname, 0));
+    try fmtField(w, "cpus", cpuModel(a) orelse "unknown");
+    try fmtField(w, "cpus nb", try a.print("{d}", .{sys.cpuCount()}));
+    if (sysmetrics.ram(a, x.env)) |r| {
+        try fmtField(w, "freemem", try a.print("{d}", .{r.available}));
+        try fmtField(w, "totalmem", try a.print("{d}", .{r.total}));
+    }
+    try fmtField(w, "home", x.env.get("HOME") orelse "");
+    try fmtField(w, "rtz home", x.home.root);
+    try w.writeAll(fmt_sep ++ "\n");
+    try fmtTitle(w, try Style.bold_blue.paint(a, color, "RTZ list"));
+    try printList(a, x.out, try cl.call("list", .{}), x.env);
+    try w.writeAll(fmt_sep ++ "\n");
+    try fmtTitle(w, try Style.bold_blue.paint(a, color, "Daemon logs"));
+    const log = try tail(a, x.home.log_file, 20);
+    if (log.len > 0) {
+        try w.print("{s}\n", .{try Style.gray.paint(a, color, try a.print("{s} last 20 lines:", .{x.home.log_file}))});
+        var it = std.mem.splitScalar(u8, log, '\n');
+        while (it.next()) |line| try w.print("{s}{s}\n", .{ try Style.blue.paint(a, color, "RTZ        | "), line });
+        try w.writeByte('\n');
+    }
+    try w.writeAll("```\n\n");
+    try w.print("{s}\n\n", .{try Style.bold_green.paint(a, color, "Please copy/paste the above report in your issue on https://github.com/thekorn/run-that-zig/issues")});
+}
+
+/// pm2's lib/tools/fmt.js.
+const fmt_sep = "===============================================================================";
+const fmt_line = "-------------------------------------------------------------------------------";
+
+fn fmtTitle(w: *std.Io.Writer, title: []const u8) !void {
+    // As pm2, the title's color codes count toward its length.
+    const len = title.len + 5;
+    try w.print("--- {s} {s}\n", .{ title, if (len < fmt_line.len) fmt_line[len..] else "" });
+}
+
+fn fmtField(w: *std.Io.Writer, key: []const u8, value: []const u8) !void {
+    try w.writeAll(key);
+    for (key.len..20) |_| try w.writeByte(' ');
+    try w.print(" : {s}\n", .{value});
+}
+
+/// An array as console.log prints one inside a string: items joined by ",".
+fn jsArray(a: Allocator, v: Value) ![]const u8 {
+    if (v != .array) return "";
+    var aw: std.Io.Writer.Allocating = .init(a);
+    for (v.array.items, 0..) |item, i| try aw.writer.print("{s}{s}", .{ if (i > 0) "," else "", if (item == .string) item.string else "" });
+    return aw.written();
+}
+
+fn cpuModel(a: Allocator) ?[]const u8 {
+    if (@import("builtin").os.tag == .linux) {
+        const text = sys.readFileAlloc(a, "/proc/cpuinfo", 1 << 20) catch return null;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| if (std.mem.startsWith(u8, line, "model name")) {
+            const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+            return std.mem.trim(u8, line[colon + 1 ..], " \t");
+        };
+        return null;
+    }
+    const exe = (sys.which(a, "sysctl", "/usr/sbin:/usr/bin:/sbin") catch return null) orelse return null;
+    return std.mem.trim(u8, sys.captureOutput(a, &.{ exe, "-n", "machdep.cpu.brand_string" }) catch return null, " \n");
 }
 
 fn existsTarget(list: Value, target: []const u8) bool {
