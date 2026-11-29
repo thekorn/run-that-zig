@@ -42,6 +42,8 @@ The justfile wraps the common ones; `just` comes with `devenv shell` and
 just check                    # zig fmt --check, lint, unit tests with coverage, e2e, macOS cross-build
 just run-app ls               # build rtz and run it with these arguments
 just run-app_release ls       # the same with -Doptimize=ReleaseFast
+just run-mac-app              # build zig-out/RTZ.app and open its window (macOS only)
+just run-mac-app_release      # the same with -Doptimize=ReleaseFast
 ```
 
 The sources are split by entrypoint: `src/cli/` is the `rtz` command

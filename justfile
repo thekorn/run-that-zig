@@ -23,3 +23,11 @@ run-app *args:
 # Like run-app, built with -Doptimize=ReleaseFast.
 run-app_release *args:
     zig build run -Doptimize=ReleaseFast -- "$@"
+
+# Builds the Mac app, zig-out/RTZ.app, and opens its window (macOS only).
+run-mac-app *args:
+    zig build run-app -- "$@"
+
+# Like run-mac-app, built with -Doptimize=ReleaseFast.
+run-mac-app_release *args:
+    zig build run-app -Doptimize=ReleaseFast -- "$@"
