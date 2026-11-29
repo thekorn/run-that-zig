@@ -706,6 +706,63 @@ check "deploy of an undefined env fails" "nope environment is not defined in eco
 check "deploy validates required settings" "Deploy failed Missing required property: repo" echo $(dep broken)
 cd "$WORK"; rtz delete deployed >/dev/null
 
+# --- docker runtime --------------------------------------------------------
+# Needs a reachable Docker engine and alpine:3; skipped otherwise. Runs in its
+# own RTZ_HOME, as it kills its daemon with SIGKILL.
+if docker image inspect alpine:3 >/dev/null 2>&1; then
+  MAIN_HOME=$RTZ_HOME
+  export RTZ_HOME="$MAIN_HOME/docker"
+  containers() { docker ps -aq --filter "label=rtz.home=$RTZ_HOME" "$@" | wc -l; }
+  mkdir -p "$WORK/dock" && echo "from the host" > "$WORK/dock/file.txt"
+  cat > "$WORK/dock/apps.json" <<'EOT'
+{"apps": [
+  {"name": "box", "runtime": "docker", "image": "alpine:3", "script": "sh",
+   "args": ["-c", "echo \"$GREETING ${SECRET:-unset} $(cat file.txt)\"; while true; do read -t 1 l && echo in:$l; done"],
+   "volumes": [".:/app:ro"], "container_cwd": "/app", "env": {"GREETING": "hi"}},
+  {"name": "stubborn", "runtime": "docker", "image": "alpine:3", "kill_timeout": 1000,
+   "script": "sh -c 'trap \"echo ignoring INT\" INT; while true; do sleep 0.1; done'"},
+  {"name": "crashy", "runtime": "docker", "image": "alpine:3", "script": "sh -c 'exit 7'",
+   "max_restarts": 2, "min_uptime": 5000},
+  {"name": "noimage", "runtime": "docker", "image": "rtz-no-such-image:1", "docker_args": ["--pull", "never"]}
+]}
+EOT
+  (cd "$WORK/dock" && SECRET=leak rtz start apps.json >/dev/null)
+  wait_for "a docker app goes online once its container exists" '.[] | select(.name=="box") | .pm2_env.status' online
+  wait_log "$RTZ_HOME/logs/box-out.log" "hi"
+  check "the container gets its env block and volumes, not the shell's env" "hi unset from the host" head -1 "$RTZ_HOME/logs/box-out.log"
+  check "the container's ID is listed" "64" field '.[] | select(.name=="box") | .pm2_env.container_id | length'
+  sleep 1.2
+  check "memory comes from the container's cgroup, not the client" "true" field '.[] | select(.name=="box") | .monit.memory > 0 and .monit.memory < 20000000'
+  rtz send 0 ping >/dev/null
+  wait_log "$RTZ_HOME/logs/box-out.log" "in:ping"
+  check "send reaches the container's stdin" "1" grep -c "in:ping" "$RTZ_HOME/logs/box-out.log"
+  wait_for "a missing image is errored at once" '.[] | select(.name=="noimage") | "\(.pm2_env.status) \(.pm2_env.restart_time)"' "errored 0"
+  check "the start failure is in the error log" "1" grep -c "rtz: failed to start" "$RTZ_HOME/logs/noimage-error.log"
+  wait_for "a crashing container ends errored" '.[] | select(.name=="crashy") | .pm2_env.status' errored 15
+  check "the container's exit code is recorded" "7" field '.[] | select(.name=="crashy") | .pm2_env.exit_code'
+  wait_for "stubborn container online" '.[] | select(.name=="stubborn") | .pm2_env.status' online
+  rtz stop stubborn >/dev/null
+  check "kill_timeout ends with the engine killing the container" "stopped 137" field '.[] | select(.name=="stubborn") | "\(.pm2_env.status) \(.pm2_env.exit_code)"'
+  check "a stopped container is removed" "1" containers
+  rtz delete stubborn crashy noimage >/dev/null
+  rtz save >/dev/null
+  kill -9 "$(cat "$RTZ_HOME/rtz.pid")"
+  sleep 1
+  check "a container outlives a daemon killed with SIGKILL" "1" containers
+  old=$(docker ps -q --filter "label=rtz.home=$RTZ_HOME")
+  rtz resurrect >/dev/null
+  wait_for "resurrect starts the container again" '.[] | select(.name=="box") | .pm2_env.status' online
+  check "the new daemon removed the leftover container" "" docker ps -q --filter "id=$old"
+  check "only the resurrected container runs" "1" containers
+  echo '{"name": "c", "runtime": "docker", "image": "alpine:3", "exec_mode": "cluster"}' > "$WORK/dock/cluster.json"
+  check "cluster mode is refused for docker apps" "1" sh -c "\"$RTZ\" start \"$WORK/dock/cluster.json\" 2>&1 | grep -c 'Cluster mode is not available for docker apps'"
+  rtz kill >/dev/null
+  check "kill leaves no containers" "0" containers
+  export RTZ_HOME=$MAIN_HOME
+else
+  echo "skip - docker runtime (no Docker engine with alpine:3)"
+fi
+
 # --- daemon survives SIGTERM gracefully ------------------------------------
 dpid=$(cat "$RTZ_HOME/rtz.pid")
 apppid=$(field '.[] | select(.name=="eco-b") | .pid')

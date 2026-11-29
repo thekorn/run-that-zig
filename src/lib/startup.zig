@@ -126,6 +126,9 @@ pub fn render(a: Allocator, platform: Platform, o: Options) ![]const u8 {
             \\Description=rtz process manager
             \\Documentation=https://github.com/thekorn/run-that-zig
             \\{s}
+            \\# Docker and podman apps need their engine; ordering only, so hosts
+            \\# without one are unaffected.
+            \\After=docker.service podman.service
             \\
             \\[Service]
             \\Type=forking
@@ -283,6 +286,7 @@ test "systemd unit runs resurrect with the service's RTZ_HOME" {
         "ExecStop=/usr/local/bin/rtz kill\n",
         "Environment=PATH=/opt/node/bin:/bin:",
         "After=network.target\n",
+        "After=docker.service podman.service\n",
     }) |want| try std.testing.expect(std.mem.find(u8, unit, want) != null);
     try std.testing.expectEqualStrings("/etc/systemd/system/rtz-deploy.service", try destination(a, .systemd, o, "/home/deploy"));
     var online = o;

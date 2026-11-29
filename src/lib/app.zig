@@ -87,7 +87,22 @@ pub const AppConfig = struct {
     /// Stop by sending "shutdown" over the IPC channel, as pm2's
     /// process.send('shutdown'), instead of kill_signal. Node/Bun apps only.
     shutdown_with_message: bool = false,
+    /// "native", or "docker" or "podman": the app runs in a container of
+    /// `image`, supervised through the engine's `run` client. rtz's own key;
+    /// pm2 has no container runtime.
+    runtime: []const u8 = "native",
+    /// Container apps: absolute path of the engine's CLI.
+    container_engine: ?[]const u8 = null,
+    image: ?[]const u8 = null,
+    /// Container apps: `run` options from volumes, container_cwd, port,
+    /// uid/gid and docker_args. pm_exec_path and args are the container's
+    /// command; an empty pm_exec_path runs the image's own.
+    container_args: []const []const u8 = &.{},
 };
+
+pub fn isContainer(cfg: AppConfig) bool {
+    return cfg.container_engine != null;
+}
 
 /// Node or Bun, the runtimes rtz's preload (cluster mode, IPC) works in.
 pub fn isJsRuntime(interp: []const u8) bool {

@@ -157,34 +157,55 @@ fn whichZ(a: Allocator, name: []const u8, ctx: Context) Error!?[]const u8 {
 
 /// Resolves one app declaration. `obj` uses pm2's ecosystem keys.
 pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
+    const runtime = try getString(a, obj, &.{"runtime"}) orelse "native";
+    const container = !std.mem.eql(u8, runtime, "native");
+    if (container and !std.mem.eql(u8, runtime, "docker") and !std.mem.eql(u8, runtime, "podman"))
+        return invalid("runtime must be native, docker or podman, not {s}", .{runtime});
+    const image = try getString(a, obj, &.{"image"});
+    if (container and image == null) return invalid("A {s} app needs an image", .{runtime});
+
+    // A container app's script is the container's command, run as is; without
+    // one the image's own command runs.
     var script = try getString(a, obj, &.{ "script", "cmd", "command" }) orelse
-        return invalid("No script path - aborting", .{});
+        if (container) "" else return invalid("No script path - aborting", .{});
     var args = try getArgs(a, obj, &.{"args"}) orelse &.{};
 
     var name = try getString(a, obj, &.{"name"});
     if (name == null) {
-        const base = std.Io.Dir.path.basename(script);
-        const dot = std.mem.findScalarLast(u8, base, '.');
+        const base = std.Io.Dir.path.basename(if (script.len > 0) script else image.?);
+        const dot = std.mem.findScalarLast(u8, base, if (script.len > 0) '.' else ':');
         name = if (dot != null and dot.? > 0) base[0..dot.?] else base;
     }
 
-    // `rtz start "python app.py --x"` runs through bash -c, named after the command.
+    // `rtz start "python app.py --x"` runs through bash -c, named after the
+    // command; in a container it is split into the command and its arguments.
     var interp_opt = try getString(a, obj, &.{ "interpreter", "exec_interpreter" });
     if (std.mem.findScalar(u8, script, ' ') != null) {
         if (get(obj, &.{"name"}) == null) name = script;
-        args = try a.dupe([]const u8, &.{ "-c", script });
-        script = if (try whichZ(a, "bash", ctx) != null) "bash" else "sh";
+        if (container) {
+            const words = try app.splitArgs(a, script);
+            script = if (words.len > 0) words[0] else "";
+            args = try std.mem.concat(a, []const u8, &.{ words[@min(1, words.len)..], args });
+        } else {
+            args = try a.dupe([]const u8, &.{ "-c", script });
+            script = if (try whichZ(a, "bash", ctx) != null) "bash" else "sh";
+        }
         interp_opt = "none";
     }
 
     const cwd = if (try getString(a, obj, &.{"cwd"})) |d| try resolvePath(a, ctx.cwd, d, ctx.env) else ctx.cwd;
 
-    var exec_path = try resolvePath(a, cwd, script, ctx.env);
-    if (!sys.exists(try sys.dupeZ(a, exec_path))) {
-        exec_path = try whichZ(a, script, ctx) orelse return invalid("Script not found: {s}", .{exec_path});
+    var exec_path = script;
+    if (!container) {
+        exec_path = try resolvePath(a, cwd, script, ctx.env);
+        if (!sys.exists(try sys.dupeZ(a, exec_path))) {
+            exec_path = try whichZ(a, script, ctx) orelse return invalid("Script not found: {s}", .{exec_path});
+        }
     }
 
     // Interpreter: explicit, by extension, "none" for executables, else node.
+    // A container's command runs directly.
+    if (container) interp_opt = "none";
     var interp: []const u8 = interp_opt orelse blk: {
         const ext = std.Io.Dir.path.extension(exec_path);
         for (interpreters) |entry| if (std.mem.eql(u8, ext, entry[0])) break :blk entry[1];
@@ -228,6 +249,7 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     } else instances != null and js_runtime;
     // -x / execute_command: always fork mode.
     if (try getBool(obj, "execute_command") orelse false) cluster = false;
+    if (cluster and container) return invalid("Cluster mode is not available for {s} apps", .{runtime});
     if (cluster and !js_runtime) {
         warn("Cluster mode is only available for Node.js/Bun scripts ({s} runs with interpreter '{s}'), falling back to fork mode", .{ exec_path, interp });
         cluster = false;
@@ -269,7 +291,8 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     if (try getBool(obj, "treekill")) |b| cfg.treekill = b;
     cfg.log_type = try getString(a, obj, &.{"log_type"});
     cfg.filter_env = try getFilterEnv(obj);
-    const user_home = try resolveUser(a, obj, &cfg);
+    // A container's user is the image's: uid/gid become `run --user`.
+    const user_home = if (container) null else try resolveUser(a, obj, &cfg);
 
     if (try getBool(obj, "autorestart")) |b| cfg.autorestart = b;
     if (try getNum(a, obj, "max_restarts", parseInt)) |n| cfg.max_restarts = std.math.cast(u32, n) orelse std.math.maxInt(u32);
@@ -334,8 +357,10 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
 
     // Environment: the client's environment as filter_env allows, then env,
     // then env_<name>.
+    // Containers get only the declared variables: the client's would
+    // replace the image's PATH, HOME and so on.
     var it = ctx.env.iterator();
-    while (it.next()) |e| if (app.keepsEnvKey(cfg.filter_env, e.key_ptr.*)) try cfg.env.map.put(a, e.key_ptr.*, e.value_ptr.*);
+    if (!container) while (it.next()) |e| if (app.keepsEnvKey(cfg.filter_env, e.key_ptr.*)) try cfg.env.map.put(a, e.key_ptr.*, e.value_ptr.*);
     if (get(obj, &.{"env"})) |v| try putEnv(a, &cfg.env, v, "env");
     if (ctx.env_name) |en| {
         const key = try a.print("env_{s}", .{en});
@@ -344,7 +369,38 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     if (try getString(a, obj, &.{"port"})) |port| try cfg.env.map.put(a, "PORT", port);
     if (user_home) |h| try cfg.env.map.put(a, "HOME", h);
     try cfg.env.map.put(a, "RTZ_HOME", ctx.home.root);
+    if (container) try resolveContainer(a, obj, &cfg, runtime, image.?, ctx);
     return cfg;
+}
+
+/// The engine and `run` options of a docker or podman app.
+fn resolveContainer(a: Allocator, obj: ObjectMap, cfg: *app.AppConfig, runtime: []const u8, image: []const u8, ctx: Context) Error!void {
+    cfg.runtime = runtime;
+    cfg.image = image;
+    cfg.container_engine = try whichZ(a, runtime, ctx) orelse
+        return invalid("{s} is NOT AVAILABLE in PATH. (type 'which {s}' to double check.)", .{ runtime, runtime });
+    var opts: std.ArrayList([]const u8) = .empty;
+    // "host:container[:mode]"; a host path (not a named volume) is relative to cwd.
+    const volumes = try getArgs(a, obj, &.{"volumes"}) orelse &.{};
+    for (volumes) |v| {
+        const colon = std.mem.findScalar(u8, v, ':') orelse return invalid("volume {s} must be host:container", .{v});
+        const host = v[0..colon];
+        const is_path = host.len > 0 and (host[0] == '.' or host[0] == '/' or host[0] == '~');
+        const full = if (is_path) try resolvePath(a, cfg.pm_cwd, host, ctx.env) else host;
+        try opts.appendSlice(a, &.{ "-v", try a.print("{s}{s}", .{ full, v[colon..] }) });
+    }
+    if (try getString(a, obj, &.{"container_cwd"})) |w| try opts.appendSlice(a, &.{ "-w", w });
+    if (try getString(a, obj, &.{"port"})) |port| try opts.appendSlice(a, &.{ "-p", try a.print("{s}:{s}", .{ port, port }) });
+    const user = try getString(a, obj, &.{ "uid", "user" });
+    const group = try getString(a, obj, &.{"gid"});
+    if (user) |u| {
+        try opts.appendSlice(a, &.{ "--user", if (group) |g| try a.print("{s}:{s}", .{ u, g }) else u });
+    } else if (group != null) return invalid("gid needs uid for {s} apps", .{runtime});
+    try opts.appendSlice(a, try getArgs(a, obj, &.{"docker_args"}) orelse &.{});
+    cfg.container_args = try opts.toOwnedSlice(a);
+    // The watcher sees the host's files, which only matter mounted.
+    if (cfg.watch and volumes.len == 0)
+        warn("{s} watches host files but mounts no volumes; changes there do not reach the container", .{cfg.name});
 }
 
 /// filter_env as pm2 accepts it, normalized: true, a key, or a non-empty list
@@ -536,6 +592,55 @@ test "resolve applies pm2 naming, interpreter and env rules" {
     try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"script\":\"no-such-binary-xyz\"}"), ctx));
     try std.testing.expect(std.mem.startsWith(u8, err_msg, "Script not found"));
     try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"name\":\"x\"}"), ctx));
+}
+
+test "resolve builds docker apps without the host's script or environment" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    var ctx = try testCtx(a, &env);
+    // A stand-in engine on PATH.
+    const bin = try a.print("/tmp/rtz-config-test-{d}", .{c.getpid()});
+    try sys.mkdirP(a, bin);
+    defer _ = sys.runArgv(a, &.{ "/bin/rm", "-rf", bin }) catch {};
+    _ = c.symlink("/bin/true", try a.printSentinel("{s}/docker", .{bin}, 0));
+    try env.put("PATH", bin);
+    try env.put("SHELL_ONLY", "leak");
+    ctx.cwd = "/srv";
+
+    const api = try resolve(a, try parseObj(a,
+        \\{"runtime":"docker","image":"ghcr.io/acme/api:1.2","script":"no-such-host-cmd --x","args":["--y"],
+        \\ "volumes":[".:/app:ro","data:/data"],"container_cwd":"/app","port":3000,"uid":"1000","gid":"50",
+        \\ "docker_args":["--memory","64m"],"env":{"A":"1"},"instances":2}
+    ), ctx);
+    try std.testing.expectEqualStrings("no-such-host-cmd --x", api.name);
+    try std.testing.expectEqualStrings("no-such-host-cmd", api.pm_exec_path);
+    try std.testing.expectEqual(@as(usize, 2), api.args.len);
+    try std.testing.expectEqualStrings("--x", api.args[0]);
+    try std.testing.expectEqualStrings("--y", api.args[1]);
+    try std.testing.expectEqualStrings("none", api.exec_interpreter);
+    try std.testing.expectEqualStrings("fork_mode", api.exec_mode);
+    try std.testing.expect(std.mem.endsWith(u8, api.container_engine.?, "/docker"));
+    const want = [_][]const u8{ "-v", "/srv:/app:ro", "-v", "data:/data", "-w", "/app", "-p", "3000:3000", "--user", "1000:50", "--memory", "64m" };
+    try std.testing.expectEqual(want.len, api.container_args.len);
+    for (want, api.container_args) |w, g| try std.testing.expectEqualStrings(w, g);
+    // Only declared variables: the shell's would replace the image's.
+    try std.testing.expectEqualStrings("1", api.env.map.get("A").?);
+    try std.testing.expectEqualStrings("3000", api.env.map.get("PORT").?);
+    try std.testing.expect(api.env.map.get("SHELL_ONLY") == null and api.env.map.get("PATH") == null);
+    try std.testing.expect(api.uid == null);
+
+    // Without a script the image's command runs, and the app is named after the image.
+    const plain = try resolve(a, try parseObj(a, "{\"runtime\":\"docker\",\"image\":\"ghcr.io/acme/api:1.2\"}"), ctx);
+    try std.testing.expectEqualStrings("api", plain.name);
+    try std.testing.expectEqualStrings("", plain.pm_exec_path);
+
+    try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"runtime\":\"docker\",\"image\":\"x\",\"exec_mode\":\"cluster\"}"), ctx));
+    try std.testing.expectEqualStrings("Cluster mode is not available for docker apps", err_msg);
+    try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"runtime\":\"docker\",\"script\":\"x\"}"), ctx));
+    try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"runtime\":\"podman\",\"image\":\"x\"}"), ctx));
+    try std.testing.expect(std.mem.startsWith(u8, err_msg, "podman is NOT AVAILABLE"));
 }
 
 test "resolve checks option types and reports the bad key" {

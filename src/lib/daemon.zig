@@ -87,6 +87,19 @@ const Proc = struct {
     /// cron_restart, parsed, and its next match in wall-clock seconds.
     cron: ?logrotate.Cron = null,
     next_cron: ?i64 = null,
+    /// Container apps: the engine writes the container's ID to cid_path once
+    /// it created the container; the app is launching until then.
+    cid_path: [:0]const u8 = "",
+    container_id: [64]u8 = undefined,
+    container_id_len: usize = 0,
+    /// The container's cgroup v2 directory, for CPU and memory; empty until
+    /// found. Looked for a few times, as the container may not run yet.
+    cgroup_buf: [512]u8 = undefined,
+    cgroup_len: usize = 0,
+    cgroup_tries: u8 = 0,
+    /// The stop escalated to `<engine> kill`: SIGKILL to the client would
+    /// leave the container running.
+    container_killed: bool = false,
 };
 
 const Stream = struct {
@@ -103,6 +116,9 @@ const Stream = struct {
 };
 
 const Listener = struct { port: u16, fd: c.fd_t };
+
+/// Total CPU time and resident memory of an app.
+const Sample = struct { cpu_ns: u64, rss_bytes: u64 };
 
 const Conn = struct {
     id: u64,
@@ -218,6 +234,29 @@ pub const Daemon = struct {
         }
         timefmt.initTimezone();
         d.loadModuleConf();
+        d.removeLeftoverContainers();
+    }
+
+    /// Containers of this RTZ_HOME that outlived the daemon that started them,
+    /// for example after a crash: removed, so resurrect starts them afresh
+    /// and none keeps running unsupervised.
+    fn removeLeftoverContainers(d: *Daemon) void {
+        var scratch: std.heap.ArenaAllocator = .init(d.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const label = a.print("label=rtz.home={s}", .{d.home.root}) catch return;
+        const path_env = if (c.getenv("PATH")) |v| std.mem.span(v) else null;
+        for ([_][]const u8{ "docker", "podman" }) |name| {
+            const engine = (sys.which(a, name, path_env) catch null) orelse continue;
+            const out = sys.captureOutput(a, &.{ engine, "ps", "-aq", "--filter", label }) catch continue;
+            var ids: std.ArrayList([]const u8) = .empty;
+            ids.appendSlice(a, &.{ engine, "rm", "-f" }) catch return;
+            var it = std.mem.tokenizeAny(u8, out, " \n");
+            while (it.next()) |id| ids.append(a, id) catch return;
+            if (ids.items.len == 3) continue;
+            dlog("Removing {d} {s} containers left by a previous daemon", .{ ids.items.len - 3, name });
+            _ = sys.runArgv(a, ids.items) catch {};
+        }
     }
 
     fn teardown(d: *Daemon) void {
@@ -402,6 +441,23 @@ pub const Daemon = struct {
 
         const exit_code: i32 = code orelse 0;
         const was_stopping = p.status == .stopping or p.status == .stopped or p.status == .errored;
+        if (app.isContainer(p.cfg)) {
+            // 125 before the engine wrote the container's ID: it could not
+            // create the container (no such image, a bad option), which no
+            // restart fixes, as a failed execve of a native app.
+            if (!was_stopping and !d.killing and code == 125 and !sys.exists(p.cid_path)) {
+                p.status = .errored;
+                p.exit_code = exit_code;
+                dlog("App [{s}:{d}] failed to start: {s} could not create the container (exit 125)", .{ p.cfg.name, p.pm_id, p.cfg.runtime });
+                if (p.err_fd >= 0) sys.writeAll(p.err_fd, "rtz: failed to start: the container engine could not create the container (exit 125)\n");
+                d.publishProcess(p, "errored");
+                return;
+            }
+            _ = c.unlink(p.cid_path.ptr);
+            p.container_id_len = 0;
+            p.cgroup_len = 0;
+            p.container_killed = false;
+        }
         var stopping = was_stopping or !p.cfg.autorestart;
         for (p.cfg.stop_exit_codes) |sc| {
             if (sc == exit_code) stopping = true;
@@ -509,6 +565,13 @@ pub const Daemon = struct {
                         p.group_killed = true;
                         p.kill_deadline = now + @as(i64, @intCast(p.cfg.kill_timeout));
                     }
+                } else if (p.pid > 0 and app.isContainer(p.cfg) and !p.container_killed and p.container_id_len > 0) {
+                    // SIGKILL to the client would leave the container running;
+                    // the client exits once the container is gone.
+                    dlog("Container of App [{s}:{d}] still alive after {d}ms, running {s} kill now...", .{ p.cfg.name, p.pm_id, p.cfg.kill_timeout, p.cfg.runtime });
+                    d.killContainer(p);
+                    p.container_killed = true;
+                    p.kill_deadline = now + @as(i64, @intCast(p.cfg.kill_timeout));
                 } else if (p.pid > 0) {
                     dlog("Process with pid {d} still alive after {d}ms, sending it SIGKILL now...", .{ p.pid, p.cfg.kill_timeout });
                     signalApp(p, p.pid, .KILL);
@@ -544,12 +607,15 @@ pub const Daemon = struct {
     fn sampleAndWork(d: *Daemon) void {
         const wall = sys.realtimeMs();
         for (d.procs.items) |p| {
+            if (p.pid > 0 and p.status == .launching and app.isContainer(p.cfg)) d.checkContainerCreated(p);
             if (p.pid <= 0 or p.status != .online) {
                 p.cpu = 0;
                 p.memory = 0;
                 continue;
             }
-            if (d.readProcSample(p.pid)) |sample| {
+            // A container's client is not the app: measure its cgroup.
+            const got = if (app.isContainer(p.cfg)) d.readCgroupSample(p) else d.readProcSample(p.pid);
+            if (got) |sample| {
                 if (p.last_sample > 0 and wall > p.last_sample and sample.cpu_ns >= p.last_cpu_ns) {
                     const ms = @as(f64, @floatFromInt(sample.cpu_ns - p.last_cpu_ns)) / 1e6;
                     p.cpu = ms / @as(f64, @floatFromInt(wall - p.last_sample)) * 100.0;
@@ -572,7 +638,7 @@ pub const Daemon = struct {
 
     /// Total CPU time and resident memory of a process: from /proc on Linux,
     /// from proc_pidinfo() on macOS.
-    fn readProcSample(d: *Daemon, pid: c.pid_t) ?struct { cpu_ns: u64, rss_bytes: u64 } {
+    fn readProcSample(d: *Daemon, pid: c.pid_t) ?Sample {
         if (builtin.os.tag.isDarwin()) {
             var info: ProcTaskInfo = undefined;
             if (proc_pidinfo(pid, proc_pidtaskinfo, 0, &info, @sizeOf(ProcTaskInfo)) != @sizeOf(ProcTaskInfo)) return null;
@@ -657,6 +723,7 @@ pub const Daemon = struct {
             if (log_path) |lp| log_path = try idSuffix(a, lp, ".log", p.pm_id);
         }
         const pid_path = if (cfg.pm_pid_path) |s| try idSuffix(a, s, ".pid", p.pm_id) else try a.printSentinel("{s}/{s}-{d}.pid", .{ d.home.pids, safe, p.pm_id }, 0);
+        const cid_path = try a.printSentinel("{s}/{s}-{d}.cid", .{ d.home.pids, safe, p.pm_id }, 0);
 
         // The watcher borrows paths from the old config; restart re-creates it.
         d.disableWatch(p);
@@ -669,6 +736,7 @@ pub const Daemon = struct {
         p.err_path = err_path;
         p.log_path = log_path;
         p.pid_path = pid_path;
+        p.cid_path = cid_path;
         // As pm2's registerCron, a new config re-registers the job.
         p.cron = if (cfg.cron_restart) |pat| logrotate.Cron.parse(app.cronAlias(pat)) catch null else null;
         p.next_cron = if (p.cron) |cr| cr.next(@divFloor(sys.realtimeMs(), 1000)) else null;
@@ -754,17 +822,20 @@ pub const Daemon = struct {
         // The preload's channel on fd 3: every cluster instance, and fork-mode
         // Node/Bun apps that are stopped with a message.
         const ipc = cluster or (p.cfg.shutdown_with_message and !direct and app.isJsRuntime(p.cfg.exec_interpreter));
-        if (!direct) {
-            try argv.append(a, try sys.dupeZ(a, p.cfg.exec_interpreter));
-            if (ipc) {
-                try argv.append(a, "-r");
-                try argv.append(a, d.home.preload.ptr);
+        const container = app.isContainer(p.cfg);
+        if (!container) {
+            if (!direct) {
+                try argv.append(a, try sys.dupeZ(a, p.cfg.exec_interpreter));
+                if (ipc) {
+                    try argv.append(a, "-r");
+                    try argv.append(a, d.home.preload.ptr);
+                }
+                for (p.cfg.node_args) |arg| try argv.append(a, try sys.dupeZ(a, arg));
             }
-            for (p.cfg.node_args) |arg| try argv.append(a, try sys.dupeZ(a, arg));
+            try argv.append(a, try sys.dupeZ(a, p.cfg.pm_exec_path));
+            for (p.cfg.args) |arg| try argv.append(a, try sys.dupeZ(a, arg));
+            try argv.append(a, null);
         }
-        try argv.append(a, try sys.dupeZ(a, p.cfg.pm_exec_path));
-        for (p.cfg.args) |arg| try argv.append(a, try sys.dupeZ(a, arg));
-        try argv.append(a, null);
 
         // pm2 passes its own fields to the app's environment.
         var env: std.array_hash_map.String([]const u8) = .empty;
@@ -787,6 +858,23 @@ pub const Daemon = struct {
         }
         try env.put(a, "RTZ_HOME", d.home.root);
         var envp: std.ArrayList(?[*:0]const u8) = .empty;
+        if (container) {
+            try d.containerArgv(a, p, &argv, &env);
+            // The engine's client runs with the daemon's environment (PATH,
+            // HOME, DOCKER_HOST); `-e KEY` passes the app's variables on.
+            var i: usize = 0;
+            while (sys.environ[i]) |kv| : (i += 1) {
+                const entry = std.mem.span(kv);
+                const eq = std.mem.findScalar(u8, entry, '=') orelse continue;
+                if (!env.contains(entry[0..eq])) try envp.append(a, kv);
+            }
+            // The engine refuses to start when the cid file exists.
+            _ = c.unlink(p.cid_path.ptr);
+            p.container_id_len = 0;
+            p.cgroup_len = 0;
+            p.cgroup_tries = 0;
+            p.container_killed = false;
+        }
         var eit = env.iterator();
         while (eit.next()) |e| try envp.append(a, try a.printSentinel("{s}={s}", .{ e.key_ptr.*, e.value_ptr.* }, 0));
         try envp.append(a, null);
@@ -873,7 +961,7 @@ pub const Daemon = struct {
         sys.close(p.stdin_fd);
         p.stdin_fd = in_pipe[1];
         if (p.stdin_fd >= 0) sys.setNonBlocking(p.stdin_fd);
-        p.status = .online;
+        p.status = if (container) .launching else .online;
         p.pm_uptime = sys.realtimeMs();
         if (p.created_at == 0) p.created_at = p.pm_uptime;
         p.last_sample = 0;
@@ -881,8 +969,112 @@ pub const Daemon = struct {
         var pidbuf: [32]u8 = undefined;
         sys.writeFileAtomic(d.gpa, p.pid_path, std.mem.print(&pidbuf, "{d}", .{pid}) catch unreachable) catch {};
         if (p.cfg.watch and p.watcher == null) d.enableWatch(p);
+        if (container) {
+            dlog("App [{s}:{d}] launching {s} container of {s}", .{ p.cfg.name, p.pm_id, p.cfg.runtime, p.cfg.image.? });
+            return;
+        }
         dlog("App [{s}:{d}] online", .{ p.cfg.name, p.pm_id });
         d.publishProcess(p, "online");
+    }
+
+    /// `<engine> run` for a container app. `--rm` and no restart policy:
+    /// rtz restarts it. `--init`, because PID 1 without a handler ignores
+    /// SIGINT and SIGTERM. The client streams the output, so the engine keeps
+    /// no second copy of the logs. The labels let a new daemon find the
+    /// containers an old one left behind.
+    fn containerArgv(d: *Daemon, a: Allocator, p: *Proc, argv: *std.ArrayList(?[*:0]const u8), env: *const std.array_hash_map.String([]const u8)) !void {
+        const cfg = p.cfg;
+        var words: std.ArrayList([]const u8) = .empty;
+        try words.appendSlice(a, &.{ cfg.container_engine.?, "run", "--rm", "-i", "--init", "--log-driver", "none", "--cidfile", p.cid_path });
+        try words.appendSlice(a, &.{ "--label", try a.print("rtz.home={s}", .{d.home.root}) });
+        try words.appendSlice(a, &.{ "--label", try a.print("rtz.name={s}", .{cfg.name}) });
+        try words.appendSlice(a, &.{ "--label", try a.print("rtz.pm_id={d}", .{p.pm_id}) });
+        for (env.keys()) |k| try words.appendSlice(a, &.{ "-e", k });
+        try words.appendSlice(a, cfg.container_args);
+        try words.append(a, cfg.image.?);
+        if (cfg.pm_exec_path.len > 0) try words.append(a, cfg.pm_exec_path);
+        try words.appendSlice(a, cfg.args);
+        for (words.items) |w| try argv.append(a, try sys.dupeZ(a, w));
+        try argv.append(a, null);
+    }
+
+    /// A launching container app goes online once the engine wrote its ID.
+    fn checkContainerCreated(d: *Daemon, p: *Proc) void {
+        var buf: [128]u8 = undefined;
+        const fd = c.open(p.cid_path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd < 0) return;
+        const n = c.read(fd, &buf, buf.len);
+        sys.close(fd);
+        if (n <= 0) return;
+        const id = std.mem.trim(u8, buf[0..@intCast(n)], " \n");
+        if (id.len == 0 or id.len > p.container_id.len) return;
+        @memcpy(p.container_id[0..id.len], id);
+        p.container_id_len = id.len;
+        p.status = .online;
+        p.pm_uptime = sys.realtimeMs();
+        dlog("App [{s}:{d}] online (container {s})", .{ p.cfg.name, p.pm_id, id[0..@min(12, id.len)] });
+        d.publishProcess(p, "online");
+    }
+
+    /// Finds the container's cgroup v2 directory from any of its processes,
+    /// whose /proc/<pid>/cgroup names a scope or directory with its ID.
+    fn findContainerCgroup(d: *Daemon, p: *Proc) void {
+        if (builtin.os.tag != .linux or p.container_id_len == 0 or p.cgroup_tries >= 10) return;
+        p.cgroup_tries += 1;
+        const id = p.container_id[0..p.container_id_len];
+        const dir = c.opendir("/proc") orelse return;
+        defer _ = c.closedir(dir);
+        while (c.readdir(dir)) |ent| {
+            const pid_name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&ent.name)), 0);
+            if (pid_name.len == 0 or !std.ascii.isDigit(pid_name[0])) continue;
+            var pb: [64]u8 = undefined;
+            const path = std.mem.print(&pb, "/proc/{s}/cgroup", .{pid_name}) catch continue;
+            const text = sys.readFileAlloc(d.gpa, path, 4096) catch continue;
+            defer d.gpa.free(text);
+            // cgroup v2: a single "0::<path>" line.
+            const line = std.mem.trim(u8, text, " \n");
+            if (!std.mem.startsWith(u8, line, "0::") or std.mem.find(u8, line, id) == null) continue;
+            const full = std.mem.print(&p.cgroup_buf, "/sys/fs/cgroup{s}", .{line[3..]}) catch return;
+            p.cgroup_len = full.len;
+            return;
+        }
+    }
+
+    /// CPU time and memory of a container's cgroup.
+    fn readCgroupSample(d: *Daemon, p: *Proc) ?Sample {
+        if (p.cgroup_len == 0) d.findContainerCgroup(p);
+        if (p.cgroup_len == 0) return null;
+        const dir = p.cgroup_buf[0..p.cgroup_len];
+        var pb: [600]u8 = undefined;
+        const mem_text = sys.readFileAlloc(d.gpa, std.mem.print(&pb, "{s}/memory.current", .{dir}) catch return null, 64) catch return null;
+        defer d.gpa.free(mem_text);
+        const cpu_text = sys.readFileAlloc(d.gpa, std.mem.print(&pb, "{s}/cpu.stat", .{dir}) catch return null, 4096) catch return null;
+        defer d.gpa.free(cpu_text);
+        var usage_usec: u64 = 0;
+        var lines = std.mem.tokenizeScalar(u8, cpu_text, '\n');
+        while (lines.next()) |l| if (std.mem.startsWith(u8, l, "usage_usec ")) {
+            usage_usec = std.fmt.parseInt(u64, l["usage_usec ".len..], 10) catch 0;
+        };
+        const mem = std.fmt.parseInt(u64, std.mem.trim(u8, mem_text, " \n"), 10) catch return null;
+        return .{ .cpu_ns = usage_usec * std.time.ns_per_us, .rss_bytes = mem };
+    }
+
+    /// Runs `<engine> kill <id>` without waiting; reap ignores its exit.
+    fn killContainer(d: *Daemon, p: *Proc) void {
+        _ = d;
+        const engine = p.cfg.container_engine.?;
+        var eb: [1024]u8 = undefined;
+        var ib: [72]u8 = undefined;
+        const engine_z = std.mem.printSentinel(&eb, "{s}", .{engine}, 0) catch return;
+        const id_z = std.mem.printSentinel(&ib, "{s}", .{p.container_id[0..p.container_id_len]}, 0) catch return;
+        const argv = [_:null]?[*:0]const u8{ engine_z, "kill", id_z };
+        const pid = c.fork();
+        if (pid != 0) return;
+        _ = c.setsid();
+        const devnull = c.open("/dev/null", .{ .ACCMODE = .RDWR });
+        for ([_]c.fd_t{ 0, 1, 2 }) |fd| _ = c.dup2(devnull, fd);
+        _ = c.execve(engine_z, &argv, @ptrCast(sys.environ));
+        c._exit(127);
     }
 
     /// Asks a process to stop: kill_signal to its process group now, SIGKILL
@@ -1538,7 +1730,8 @@ pub const Daemon = struct {
             // was at start unless the client passes --filter-env.
             if (req.params.get("update_env")) |ue| if (ue == .object) {
                 const filter = if (req.params.get("filter_env")) |f| (if (f == .null) null else f) else null;
-                for (ids) |id| if (d.byId(id)) |p| try updateEnv(p, ue.object, filter orelse p.cfg.filter_env);
+                // Containers keep their declared variables only, as at start.
+                for (ids) |id| if (d.byId(id)) |p| if (!app.isContainer(p.cfg)) try updateEnv(p, ue.object, filter orelse p.cfg.filter_env);
             };
             const rolling = eq(u8, m, "reload");
             for (ids) |id| if (d.byId(id)) |p| {
@@ -1820,6 +2013,10 @@ fn writeProc(js: *Stringify, p: *Proc) !void {
     try js.write(p.prev_restart_delay);
     try js.objectField("exit_code");
     try js.write(p.exit_code);
+    if (app.isContainer(p.cfg)) {
+        try js.objectField("container_id");
+        try js.write(if (p.container_id_len > 0) p.container_id[0..p.container_id_len] else null);
+    }
     try js.endObject();
     try js.endObject();
 }

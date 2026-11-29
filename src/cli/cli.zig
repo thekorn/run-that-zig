@@ -191,6 +191,8 @@ const specs = [_]Spec{
     .{ .long = "gid", .key = "gid" },
     .{ .long = "execute-command", .short = 'x', .key = "execute_command", .kind = .flag },
     .{ .long = "shutdown-with-message", .key = "shutdown_with_message", .kind = .flag },
+    .{ .long = "runtime", .key = "runtime" },
+    .{ .long = "image", .key = "image" },
     // Options of rtz itself rather than of an app.
     .{ .long = "env", .key = "@env" },
     .{ .long = "user", .short = 'u', .key = "@user" },
@@ -760,6 +762,7 @@ const usage =
     \\  -i/--instances <N|max|-N>, --wait-ready, --listen-timeout, --instance-var
     \\  -c/--cron/--cron-restart <pattern>  restart on a cron schedule ("0" turns it off)
     \\  (Node/Bun scripts with instances run in cluster mode; `reload` is rolling)
+    \\  --runtime docker|podman --image <image>  run the script as a container's command
     \\
     \\Startup options: -u/--user <name>, --hp <home>, --service-name <name>, --wait-ip
     \\  (`stop --watch` stops watching; `restart --watch` starts it)
