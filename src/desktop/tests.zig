@@ -58,6 +58,31 @@ test "shows how to start the daemon when none answers" {
     try std.testing.expectEqualStrings("ping", s.last_command.items);
 }
 
+test "starts a file dropped on the empty page" {
+    var s: State = .init(std.testing.allocator, "/nonexistent/rtz.sock");
+    defer s.deinit();
+    s.setSnapshot(&.{}, now);
+    var t: ui.Tester = undefined;
+    try setup(&t, &s);
+    defer t.deinit();
+    try std.testing.expect(t.hasText("Drop a script or ecosystem file"));
+    // Links that aren't files are ignored.
+    t.drop(700, 400, &.{"https://example.com/app.js"}, "");
+    try std.testing.expectEqualStrings("", s.last_command.items);
+    t.drop(700, 400, &.{"file:///Users/me/my%20app/ecosystem.config.js"}, "");
+    try std.testing.expectEqualStrings("start /Users/me/my app/ecosystem.config.js", s.last_command.items);
+    // Finder drags file reference URLs (file:///.file/id=…), not paths.
+    const objc = nanoui.objc;
+    const file = objc.msg(objc.Object, objc.class("NSURL"), "fileURLWithPath:", .{objc.nsString("/private/etc/hosts")});
+    const ref = objc.fromNSString(objc.msg(?objc.Object, objc.msg(objc.Object, file, "fileReferenceURL", .{}), "absoluteString", .{}));
+    try std.testing.expect(std.mem.startsWith(u8, ref, "file:///.file/id="));
+    t.drop(700, 400, &.{ref}, "");
+    try std.testing.expectEqualStrings("start /private/etc/hosts", s.last_command.items);
+    s.last_command.clearRetainingCapacity();
+    try t.clickText("Drop a script or ecosystem file");
+    try std.testing.expectEqualStrings("start", s.last_command.items);
+}
+
 test {
     _ = rtz;
     _ = @import("state.zig");

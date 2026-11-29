@@ -1,7 +1,8 @@
 //! The page beside the sidebar: the selected app's header with its
 //! actions, tiles for its CPU and memory over dot graphs of the last two
 //! minutes, its output and errors, and its details and files. When no
-//! daemon answers, a card to start one; when it has no apps, how to add one.
+//! daemon answers, a card to start one; when it has no apps, how to add one
+//! and a place to drop a script or ecosystem file.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
@@ -16,7 +17,7 @@ const log_h = 300;
 
 pub fn page(s: *State, c: *ui.Context, k: K) void {
     if (!s.connected) return offline(s, c, k);
-    const p = s.selectedProc() orelse return empty(c, k);
+    const p = s.selectedProc() orelse return empty(s, c, k);
     const busy = s.running != null;
     const up = isUp(p.*);
     const id = c.print("{d}", .{p.id});
@@ -162,20 +163,35 @@ fn offline(s: *State, c: *ui.Context, k: K) void {
     if (parts.button(c, k, "arrow.counterclockwise", "Resurrect saved apps", .plain, busy)) s.run(&.{"resurrect"});
 }
 
-fn empty(c: *ui.Context, k: K) void {
+/// How to add an app; a file dropped anywhere on the page starts it.
+fn empty(s: *State, c: *ui.Context, k: K) void {
     {
         const h = parts.header(c, k, "rtz", "No apps are running");
         h.end();
     }
     const box = ui.div(c).column().wFull().grow().center().p(20);
     defer box.end();
+    const busy = s.running != null;
+    // Always a target: the drop's own frame may draw again once its command
+    // runs, and a page that stopped taking drops then would refuse it.
+    c.acceptDrop(box.index);
+    if (c.dropAt(box.index)) |drop| if (!busy and drop.urls.len > 0) s.startDropped(drop.urls[0]);
+    const over = !busy and if (c.input.drag_over) |p| if (c.rects.get(box.id())) |r| r.contains(p) else false else false;
     const d = parts.card(c, k).w(460).gap(10);
     defer d.end();
     {
         const t = parts.title(c, "plus.app", "No apps yet", k.accent);
         t.end();
     }
-    ui.text(c, "Use Start… in the sidebar to run a script or an ecosystem file.", .{ .size = 12, .color = k.secondary, .wrap = true });
+    ui.text(c, "Run a script or an ecosystem file: drop it below, or use Start… in the sidebar.", .{ .size = 12, .color = k.secondary, .wrap = true });
+    var zone = ui.div(c).column().wFull().h(120).center().gap(8).rounded(8).borderW(1.5).dashed();
+    zone = if (over) zone.bg(k.accent.alpha(0.1)).border(k.accent) else zone.bg(k.well).border(k.tertiary.alpha(0.6));
+    zone = if (busy) zone.opacity(0.45) else zone.hover(k.hover).control();
+    defer zone.end();
+    if (!busy and zone.clicked()) s.askStart();
+    parts.chip(c, "arrow.down.doc", k.accent, 28, over);
+    ui.text(c, if (over) "Release to start it" else "Drop a script or ecosystem file", .{ .size = 13, .weight = .semibold, .color = if (over) k.accent else k.text });
+    ui.text(c, "app.js, worker.py, ecosystem.config.js, .json, .yml · or click to choose", .{ .size = 11, .color = k.tertiary });
 }
 
 fn isUp(p: rtz.Proc) bool {

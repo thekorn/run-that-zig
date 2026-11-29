@@ -175,9 +175,29 @@ pub const State = struct {
         const paths = picked orelse return;
         defer nanoui.dialog.freePaths(s.gpa, paths);
         if (paths.len == 0) return;
+        s.startFile(paths[0]);
+    }
+
+    /// Starts a file dropped on the window, given as a `file://` URL;
+    /// other links are ignored.
+    pub fn startDropped(s: *State, url: []const u8) void {
+        if (!std.mem.startsWith(u8, url, "file://")) return;
+        const objc = nanoui.objc;
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        // Finder drags file reference URLs (file:///.file/id=…), which
+        // `filePathURL` turns into the file's path; it also decodes %20s.
+        const ns_url = objc.msg(?objc.Object, objc.class("NSURL"), "URLWithString:", .{objc.nsString(url)}) orelse return;
+        const path_url = objc.msg(?objc.Object, ns_url, "filePathURL", .{}) orelse return;
+        const path = s.gpa.dupe(u8, objc.fromNSString(objc.msg(?objc.Object, path_url, "path", .{}))) catch return;
+        defer s.gpa.free(path);
+        if (path.len > 0) s.startFile(path);
+    }
+
+    fn startFile(s: *State, path: []const u8) void {
         // Ecosystem files resolve relative `cwd`s against the directory
         // the CLI runs in: the file's own.
-        s.runIn(&.{ "start", paths[0] }, std.fs.path.dirname(paths[0]) orelse "/");
+        s.runIn(&.{ "start", path }, std.fs.path.dirname(path) orelse "/");
     }
 
     /// Runs `rtz args...`; its output arrives in `message`.
