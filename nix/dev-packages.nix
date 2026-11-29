@@ -5,5 +5,6 @@
 [
   pkgs.nodejs # evaluates .config.js ecosystem files
   pkgs.jq # used by tests/e2e.sh
+  pkgs.just # runs the justfile's recipes
   (pkgs.callPackage ./zig-cov.nix { zig = pkgs.zig_0_17; })
 ]

@@ -35,13 +35,22 @@ zig build lint         # zlinter (https://github.com/kurtwagner/zlinter)
 zig build app          # the Mac app, zig-out/RTZ.app (macOS only; see Mac app)
 ```
 
+The justfile wraps the common ones; `just` comes with `devenv shell` and
+`nix develop`:
+
+```sh
+just check                    # zig fmt --check, lint, unit tests with coverage, e2e, macOS cross-build
+just run-app ls               # build rtz and run it with these arguments
+just run-app_release ls       # the same with -Doptimize=ReleaseFast
+```
+
 The sources are split by entrypoint: `src/cli/` is the `rtz` command
 (`main.zig`, the commands and `rtz monit`), `src/desktop/` the Mac app, and
 `src/lib/` rtz's core that both import as `lib` (the daemon, config files,
 watch mode, log rotation, startup scripts and the system calls under them).
 
 With [devenv](https://devenv.sh), `devenv shell` provides Zig 0.17.1, ZLS,
-node and jq, and `devenv test` runs the unit and end-to-end tests.
+node, jq and just, and `devenv test` runs the unit and end-to-end tests.
 
 `coverage` in `devenv shell` reports the unit tests' line coverage of `src/`
 with [zig-cov](https://github.com/ericsssan/zcov). Arguments go to
