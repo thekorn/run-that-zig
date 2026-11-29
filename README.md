@@ -14,6 +14,9 @@ Status: the daemon/runner works on Linux and macOS in fork mode, with watch
 mode and log rotation, and on Linux in cluster mode. Startup scripts work with
 systemd, openrc and launchd.
 
+New to rtz? [docs/getting-started.md](docs/getting-started.md) is a short
+walkthrough: install, start an app, logs, save and resurrect.
+
 ## Run with Nix
 
 ```sh

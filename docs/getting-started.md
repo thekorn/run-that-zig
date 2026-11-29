@@ -1,0 +1,53 @@
+# Getting started
+
+`rtz` (run-that-zig) is a process manager in the style of
+[pm2](https://pm2.keymetrics.io/), written in Zig. It keeps pm2's commands,
+options and ecosystem files, so what you know from pm2 carries over, but it
+runs its own daemon and keeps its state in `~/.rtz` instead of `~/.pm2`. It
+works on Linux and macOS.
+
+![rtz demo](rtz-demo.gif)
+
+## Install
+
+With Nix:
+
+```sh
+nix run github:thekorn/run-that-zig -- ls    # try it without installing
+nix profile add github:thekorn/run-that-zig  # install rtz
+```
+
+From a checkout, with Zig 0.17.1 (`devenv shell` or `nix develop` provide it,
+along with `just`):
+
+```sh
+zig build              # builds zig-out/bin/rtz
+just run-app ls        # builds and runs rtz with these arguments
+```
+
+## First steps
+
+`examples/sample.js` is a small app that logs a tick every second. The first
+command starts the daemon in the background.
+
+```sh
+rtz start examples/sample.js --name sample   # start an app
+rtz ls                                       # list apps with status, CPU and memory
+rtz logs sample --lines 20                   # show recent output and follow it
+rtz stop sample                              # stop it (rtz start sample starts it again)
+rtz save                                     # remember the app list
+rtz kill && rtz resurrect                    # stop the daemon, then bring the saved apps back
+```
+
+Apps can also come from an ecosystem file, as in pm2:
+
+```sh
+rtz start examples/ecosystem.yml --env production
+```
+
+## Next
+
+`rtz help` lists the commands and start options. The
+[README](../README.md) covers the rest: every supported command, ecosystem
+file keys, cluster mode, watch mode, log rotation, startup scripts and the
+Mac app.
