@@ -45,9 +45,27 @@ Apps can also come from an ecosystem file, as in pm2:
 rtz start examples/ecosystem.yml --env production
 ```
 
+## Mac app
+
+On macOS, rtz also comes as a window app, a graphical `rtz monit`. It lists
+the daemon's apps with their CPU and memory, logs and details. Its buttons
+start, restart, reload, stop and delete apps and save or resurrect the list.
+
+```sh
+zig build app          # builds zig-out/RTZ.app, with rtz bundled inside
+open zig-out/RTZ.app
+```
+
+![The rtz Mac app showing the sample app's CPU, memory, logs and details](rtz-mac-app.png)
+
 ## Next
 
 `rtz help` lists the commands and start options. The
 [README](../README.md) covers the rest: every supported command, ecosystem
 file keys, cluster mode, watch mode, log rotation, startup scripts and the
 Mac app.
+
+## Slides
+
+The [rtz pitch deck](https://link.excalidraw.com/p/readonly/Ds5UUzr8ZeHLN6VXJUOk)
+(Excalidraw) gives a short overview of the project.
