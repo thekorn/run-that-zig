@@ -150,3 +150,67 @@ test "install keeps user settings and set/unset edit nested keys" {
     try std.testing.expect(try unset(a, &root, "all"));
     try std.testing.expectEqual(0, root.count());
 }
+
+test "keys split on dots before colons and drop quotes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectKey(a, "plain", &.{"plain"});
+    try expectKey(a, "mod:key", &.{ "mod", "key" });
+    try expectKey(a, "mod.key:with:colons", &.{ "mod", "key:with:colons" });
+    try expectKey(a, "\"mod\".\"k\"..x", &.{ "mod", "k", "x" });
+    try std.testing.expectError(error.InvalidKey, splitKey(a, "..\"\""));
+
+    var root: ObjectMap = .empty;
+    try set(a, &root, "m:k", .{ .integer = 1 });
+    // Setting below a value replaces it with an object.
+    try set(a, &root, "m:k:deep", .{ .bool = true });
+    try std.testing.expect((try get(a, root, "m.k.deep")).?.bool);
+    try std.testing.expectEqual(null, try get(a, root, "m.k.deep.more"));
+    try std.testing.expectEqual(null, try get(a, root, "x:y"));
+    try std.testing.expect(!try unset(a, &root, "x:y"));
+    try std.testing.expect(!try unset(a, &root, "m:k:deep:more"));
+    try std.testing.expect(!try unset(a, &root, "m:k:nope"));
+}
+
+test "values print as JavaScript strings and the file round-trips" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { Value, []const u8 }{
+        .{ .{ .string = "s" }, "s" },                  .{ .{ .bool = false }, "false" },
+        .{ .null, "null" },                            .{ .{ .integer = -3 }, "-3" },
+        .{ .{ .float = 1.5 }, "1.5" },                 .{ .{ .number_string = "1e400" }, "1e400" },
+        .{ .{ .object = .empty }, "[object Object]" },
+    }) |case| try std.testing.expectEqualStrings(case[1], try valueText(a, case[0]));
+
+    var tmpl = "/tmp/rtz-modconf-XXXXXX".*;
+    const dir = std.mem.span(mkdtemp(&tmpl) orelse return error.SkipZigTest);
+    defer _ = sys.captureOutput(a, &.{ "/bin/rm", "-rf", dir }) catch {};
+    const path = try a.print("{s}/module_conf.json", .{dir});
+    try std.testing.expectEqual(0, (try load(a, path)).count());
+    var root: ObjectMap = .empty;
+    try install(a, &root);
+    try set(a, &root, "app:greeting", .{ .string = "hi" });
+    try save(a, path, root);
+    try std.testing.expect(std.mem.startsWith(u8, try sys.readFileAlloc(a, path, 1 << 16), "{\n    \"pm2-logrotate\": {\n        \"max_size\": \"10M\",\n"));
+    const back = try load(a, path);
+    // display lists every module's settings but not the installed-modules record.
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try display(a, &aw.writer, back, null);
+    try std.testing.expect(std.mem.find(u8, aw.written(), "Module: app\n$ rtz set app:greeting hi\n") != null);
+    try std.testing.expect(std.mem.find(u8, aw.written(), "$ rtz set pm2-logrotate:rotateModule true\n") != null);
+    try std.testing.expect(std.mem.find(u8, aw.written(), "module-db") == null);
+    for ([_][]const u8{ "[1]", "{oops" }) |text| {
+        try sys.writeFileAtomic(a, path, text);
+        try std.testing.expectError(error.InvalidModuleConf, load(a, path));
+    }
+}
+
+fn expectKey(a: Allocator, key: []const u8, want: []const []const u8) !void {
+    const got = try splitKey(a, key);
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+}
+
+extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;

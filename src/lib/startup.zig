@@ -304,3 +304,48 @@ test "launchd plist escapes paths and uses the service name as label" {
     try std.testing.expect(std.mem.find(u8, plist, "<string>/opt/rtz</string>\n      <string>resurrect</string>") != null);
     try std.testing.expectEqualStrings("/Users/me/Library/LaunchAgents/rtz.me.plist", try destination(a, .launchd, o, "/Users/me"));
 }
+
+test "detect prefers systemd, then openrc, then launchd, from PATH" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmpl = "/tmp/rtz-startup-XXXXXX".*;
+    const dir = std.mem.span(mkdtemp(&tmpl) orelse return error.SkipZigTest);
+    defer _ = sys.captureOutput(a, &.{ "/bin/rm", "-rf", dir }) catch {};
+    // One PATH directory per tool, each holding a link to an executable.
+    var dirs: [3][]const u8 = undefined;
+    for ([_][]const u8{ "systemctl", "rc-update", "launchctl" }, &dirs) |tool, *d| {
+        d.* = try a.print("{s}/{s}", .{ dir, tool });
+        try sys.mkdirP(a, d.*);
+        if (std.c.symlink("/bin/sh", try a.printSentinel("{s}/{s}", .{ d.*, tool }, 0)) != 0) return error.SkipZigTest;
+    }
+    const all = try a.print("{s}:{s}:{s}", .{ dirs[2], dirs[1], dirs[0] });
+    try std.testing.expectEqual(Platform.systemd, (try detect(a, all)).?);
+    try std.testing.expectEqual(Platform.openrc, (try detect(a, try a.print("{s}:{s}", .{ dirs[2], dirs[1] }))).?);
+    try std.testing.expectEqual(Platform.launchd, (try detect(a, dirs[2])).?);
+    try std.testing.expectEqual(@as(?Platform, null), try detect(a, dir));
+}
+
+test "install and remove commands for each init system" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var o: Options = .{ .user = "me", .home = "/h/.rtz", .rtz = "/bin/rtz", .path_env = "/bin", .service_name = "svc" };
+    try expectCmds(try commands(a, .systemd, true, o, "/etc/systemd/system/svc.service"), &.{"systemctl enable svc"});
+    try expectCmds(try commands(a, .launchd, true, o, "/L/svc.plist"), &.{"launchctl load -w '/L/svc.plist'"});
+    try expectCmds(try commands(a, .launchd, false, o, "/L/svc.plist"), &.{ "launchctl remove svc || true", "rm '/L/svc.plist'" });
+    try expectCmds(try commands(a, .openrc, true, o, "/etc/init.d/svc"), &.{ "chmod +x /etc/init.d/svc", "rc-update add svc default" });
+    // Values pass through to the plist with &, < and > escaped.
+    o.service_name = "a<b>&c";
+    const plist = try render(a, .launchd, o);
+    try std.testing.expect(std.mem.find(u8, plist, "<string>a&lt;b&gt;&amp;c</string>") != null);
+    try std.testing.expect(std.mem.find(u8, plist, "<string>/tmp/a&lt;b&gt;&amp;c.err</string>") != null);
+    try std.testing.expect(std.mem.find(u8, plist, "a<b") == null);
+}
+
+fn expectCmds(got: []const []const u8, want: []const []const u8) !void {
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+}
+
+extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;

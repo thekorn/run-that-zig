@@ -49,3 +49,22 @@ test fileSafeName {
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("my-app-v2-x.js", got);
 }
+
+test "Home lives in RTZ_HOME, else ~/.rtz, else /tmp/.rtz" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    try std.testing.expectEqualStrings("/tmp/.rtz", (try Home.init(a, &env)).root);
+    try env.put("HOME", "/home/me");
+    const h = try Home.init(a, &env);
+    try std.testing.expectEqualStrings("/home/me/.rtz", h.root);
+    try std.testing.expectEqualStrings("/home/me/.rtz/logs", h.logs);
+    try std.testing.expectEqualStrings("/home/me/.rtz/rtz.sock", h.sock);
+    try std.testing.expectEqualStrings("/home/me/.rtz/dump.rtz", h.dump);
+    try env.put("RTZ_HOME", "/srv/rtz");
+    const r = try Home.init(a, &env);
+    try std.testing.expectEqualStrings("/srv/rtz/rtz.pid", r.pid_file);
+    try std.testing.expectEqualStrings("/srv/rtz/rtz-cluster.js", r.preload);
+    try std.testing.expectEqualStrings("/srv/rtz/module_conf.json", r.module_conf);
+}

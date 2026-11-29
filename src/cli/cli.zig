@@ -1937,6 +1937,52 @@ test "parseArgs maps pm2 options and script args" {
     try std.testing.expectEqual(@as(i64, 250), (try parseArgs(a, &.{"--watch-delay=250ms"})).opts.get("watch_delay").?.integer);
 }
 
+test "parseArgs handles each option kind and post-processing" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // optional_next: inline value, the next word, or true before another option.
+    const l = try parseArgs(a, &.{ "-l", "all.log", "--filter-env=NODE_,SECRET", "-x" });
+    try std.testing.expectEqualStrings("all.log", l.str("log_file").?);
+    try std.testing.expect(l.opts.get("execute_command").?.bool);
+    const fe = l.opts.get("filter_env").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), fe.len);
+    try std.testing.expectEqualStrings("SECRET", fe[1].string);
+    const bare = try parseArgs(a, &.{ "--log", "--time", "--filter-env", "-" });
+    try std.testing.expect(bare.opts.get("log_file").?.bool);
+    try std.testing.expect(bare.has("time"));
+    try std.testing.expect(bare.opts.get("filter_env").?.bool);
+    try std.testing.expectEqualStrings("-", bare.positional.items[0]);
+    try std.testing.expect(!(try parseArgs(a, &.{"--filter-env=false"})).has("filter_env"));
+    try std.testing.expect((try parseArgs(a, &.{"--filter-env=true"})).opts.get("filter_env").?.bool);
+    // optional: a bare flag is true, an inline value is kept.
+    try std.testing.expect((try parseArgs(a, &.{"--watch"})).opts.get("watch").?.bool);
+    // Short options are single letters; a cluster like -fx is unknown.
+    try std.testing.expectError(error.Reported, parseArgs(a, &.{"-fx"}));
+    try std.testing.expectError(error.Reported, parseArgs(a, &.{ "app.js", "--name" }));
+    try std.testing.expectError(error.Reported, parseArgs(a, &.{"--watch-delay=soon"}));
+    try std.testing.expectError(error.Reported, parseArgs(a, &.{"--watch-delay=xms"}));
+    // A lone "-" and "--" end handling differently: "-" is positional.
+    const end = try parseArgs(a, &.{ "--", "-n", "x" });
+    try std.testing.expectEqual(@as(usize, 0), end.positional.items.len);
+    try std.testing.expectEqual(@as(usize, 2), end.script_args.?.len);
+    try std.testing.expect(end.str("name") == null);
+}
+
+test "field, fstr and fint read loosely typed JSON" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const v = try std.json.parseFromSliceLeaky(Value, arena.allocator(), "{\"id\": 3, \"up\": 12.9, \"name\": \"web\", \"n\": null}", .{});
+    try std.testing.expectEqual(@as(i64, 3), fint(v, "id"));
+    try std.testing.expectEqual(@as(i64, 12), fint(v, "up"));
+    try std.testing.expectEqual(@as(i64, 0), fint(v, "name"));
+    try std.testing.expectEqual(@as(i64, 0), fint(v, "missing"));
+    try std.testing.expectEqualStrings("web", fstr(v, "name"));
+    try std.testing.expectEqualStrings("", fstr(v, "id"));
+    try std.testing.expect(field(.{ .integer = 1 }, "id") == .null);
+    try std.testing.expect(field(v, "n") == .null);
+}
+
 test "pm2 number formatting" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1944,6 +1990,10 @@ test "pm2 number formatting" {
     try std.testing.expectEqualStrings("59s", try since(a, 59_999));
     try std.testing.expectEqualStrings("2m", try since(a, 150_000));
     try std.testing.expectEqualStrings("3D", try since(a, 3 * 86_400_000 + 5));
+    try std.testing.expectEqualStrings("0s", try since(a, -5));
+    try std.testing.expectEqualStrings("5h", try since(a, 5 * 3_600_000));
+    try std.testing.expectEqualStrings("2M", try since(a, 61 * 86_400_000));
+    try std.testing.expectEqualStrings("1Y", try since(a, 400 * 86_400_000));
     try std.testing.expectEqualStrings("0b", try bytes(a, 0));
     try std.testing.expectEqualStrings("512b", try bytes(a, 512));
     try std.testing.expectEqualStrings("1.5kb", try bytes(a, 1536));

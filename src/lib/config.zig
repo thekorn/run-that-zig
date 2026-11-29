@@ -538,6 +538,148 @@ test "resolve applies pm2 naming, interpreter and env rules" {
     try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"name\":\"x\"}"), ctx));
 }
 
+test "resolve checks option types and reports the bad key" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    const ctx = try testCtx(a, &env);
+    for ([_][2][]const u8{
+        .{ "{\"script\":\"true\",\"autorestart\":\"yes\"}", "autorestart must be true or false" },
+        .{ "{\"script\":\"true\",\"treekill\":[]}", "treekill must be true or false" },
+        .{ "{\"script\":\"true\",\"max_restarts\":-2}", "max_restarts must not be negative" },
+        .{ "{\"script\":\"true\",\"min_uptime\":\"soon\"}", "invalid min_uptime: soon" },
+        .{ "{\"script\":\"true\",\"kill_timeout\":{}}", "kill_timeout must be a number" },
+        .{ "{\"script\":\"true\",\"args\":[\"a\",{}]}", "args must hold strings" },
+        .{ "{\"script\":\"true\",\"node_args\":{}}", "node_args must be a string or an array" },
+        .{ "{\"script\":\"true\",\"name\":[]}", "name must be a string" },
+        .{ "{\"script\":\"true\",\"instances\":\"lots\"}", "invalid instances: lots" },
+        .{ "{\"script\":\"true\",\"instances\":[]}", "instances must be a number or \"max\"" },
+        .{ "{\"script\":\"true\",\"exec_mode\":\"thread\"}", "exec_mode must be fork or cluster, not thread" },
+        .{ "{\"script\":\"true\",\"watch\":1}", "watch must be a boolean, a path or a list of paths" },
+        .{ "{\"script\":\"true\",\"ignore_watch\":{}}", "ignore_watch must be a string or a list" },
+        .{ "{\"script\":\"true\",\"filter_env\":[1]}", "filter_env must hold strings" },
+        .{ "{\"script\":\"true\",\"filter_env\":3}", "filter_env must be a boolean, a string or a list of strings" },
+        .{ "{\"script\":\"true\",\"kill_signal\":\"SIGNOPE\"}", "unknown kill_signal SIGNOPE" },
+        .{ "{\"script\":\"true\",\"stop_exit_codes\":\"x\"}", "invalid stop_exit_codes entry x" },
+        .{ "{\"script\":\"true\",\"stop_exit_codes\":[true]}", "stop_exit_codes must be numbers" },
+        .{ "{\"script\":\"true\",\"env\":[]}", "env must be an object" },
+        .{ "{\"script\":\"true\",\"interpreter\":\"no-such-interp\"}", "Interpreter no-such-interp is NOT AVAILABLE in PATH. (type 'which no-such-interp' to double check.)" },
+    }) |case| {
+        try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, case[0]), ctx));
+        try std.testing.expectEqualStrings(case[1], err_msg);
+    }
+    // uid/gid need root; as root, an unknown user is reported instead.
+    try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"script\":\"true\",\"uid\":\"no-such-user-xyz\"}"), ctx));
+    try std.testing.expectEqualStrings(if (c.geteuid() == 0) "User no-such-user-xyz cannot be found" else "To use --uid and --gid please run rtz as root", err_msg);
+}
+
+test "resolve reads loosely typed values as pm2 does" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    const ctx0 = try testCtx(a, &env);
+    try env.put("PM2_KILL_SIGNAL", "SIGINT");
+    try env.put("SECRET_TOKEN", "s");
+    var ctx = ctx0;
+    ctx.env_name = "staging";
+    ctx.cwd = "/srv";
+    const r = try resolve(a, try parseObj(a,
+        \\{"script":"/bin/sh","cwd":"~/app","autorestart":"false","treekill":0,"wait_ready":true,
+        \\ "max_restarts":5e9,"kill_retry_time":0,"restart_delay":1.9,"listen_timeout":"3s",
+        \\ "watch":"lib","ext":".js,.json","stop_exit_codes":"7","port":8080,"name_prefix":"team",
+        \\ "append_env_to_name":true,"filter_env":"SECRET_TOKEN","env":{"N":2.5,"J":{"k":[1]}},"time":true}
+    ), ctx);
+    try std.testing.expectEqualStrings("team:sh-staging", r.name);
+    try std.testing.expectEqualStrings("/home/t/app", r.pm_cwd);
+    try std.testing.expect(!r.autorestart and !r.treekill and r.wait_ready);
+    try std.testing.expectEqual(std.math.maxInt(u32), r.max_restarts);
+    try std.testing.expectEqual(@as(u64, 1), r.kill_retry_time);
+    try std.testing.expectEqual(@as(u64, 1), r.restart_delay);
+    try std.testing.expectEqual(@as(u64, 3000), r.listen_timeout);
+    try std.testing.expectEqualStrings("/home/t/app/lib", r.watch_paths[0]);
+    try std.testing.expectEqualSlices(u8, "js", r.watch_ext[0]);
+    try std.testing.expectEqualStrings("json", r.watch_ext[1]);
+    try std.testing.expectEqualSlices(i64, &.{7}, r.stop_exit_codes);
+    try std.testing.expectEqualStrings("SIGINT", r.kill_signal);
+    try std.testing.expectEqualStrings("YYYY-MM-DDTHH:mm:ss", r.log_date_format.?);
+    // Env: a filter_env string drops that one client key; values become strings.
+    try std.testing.expectEqualStrings("8080", r.env.map.get("PORT").?);
+    try std.testing.expectEqualStrings("2.5", r.env.map.get("N").?);
+    try std.testing.expectEqualStrings("{\"k\":[1]}", r.env.map.get("J").?);
+    try std.testing.expect(r.env.map.get("SECRET_TOKEN") == null);
+    try std.testing.expectEqualStrings("/usr/bin:/bin", r.env.map.get("PATH").?);
+    try std.testing.expectEqualStrings(ctx.home.root, r.env.map.get("RTZ_HOME").?);
+    // A prefix already in the name is not added twice; an unknown PM2_KILL_SIGNAL is ignored.
+    try env.put("PM2_KILL_SIGNAL", "NOPE");
+    const p = try resolve(a, try parseObj(a, "{\"script\":\"/bin/sh\",\"name\":\"team:api\",\"name_prefix\":\"team\",\"filter_env\":true}"), ctx0);
+    try std.testing.expectEqualStrings("team:api", p.name);
+    try std.testing.expectEqualStrings("SIGINT", p.kill_signal);
+    // filter_env true keeps only base variables such as PATH.
+    try std.testing.expect(p.env.map.get("SECRET_TOKEN") == null);
+    try std.testing.expectEqualStrings("/usr/bin:/bin", p.env.map.get("PATH").?);
+}
+
+test "resolve places log files and creates their folders" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmpl = "/tmp/rtz-config-XXXXXX".*;
+    const dir = std.mem.span(mkdtemp(&tmpl) orelse return error.SkipZigTest);
+    defer _ = sys.captureOutput(a, &.{ "/bin/rm", "-rf", dir }) catch {};
+    var env: std.process.Environ.Map = .init(a);
+    var ctx = try testCtx(a, &env);
+    ctx.cwd = dir;
+    const r = try resolve(a, try parseObj(a, "{\"script\":\"/bin/sh\",\"name\":\"my app\",\"output\":\"logs/out.log\",\"error\":\"NULL\",\"pid_file\":\"run/app.pid\",\"log_file\":true}"), ctx);
+    try std.testing.expectEqualStrings(try a.print("{s}/logs/out.log", .{dir}), r.pm_out_log_path.?);
+    try std.testing.expect(sys.exists(try a.printSentinel("{s}/logs", .{dir}, 0)));
+    try std.testing.expectEqualStrings("/dev/null", r.pm_err_log_path.?);
+    try std.testing.expectEqualStrings(try a.print("{s}/run/app.pid", .{dir}), r.pm_pid_path.?);
+    try std.testing.expectEqualStrings("/home/t/.rtz/logs/my-app.log", r.pm_log_path.?);
+    const own = try resolve(a, try parseObj(a, "{\"script\":\"/bin/sh\",\"log_file\":\"all.log\"}"), ctx);
+    try std.testing.expectEqualStrings(try a.print("{s}/all.log", .{dir}), own.pm_log_path.?);
+    const off = try resolve(a, try parseObj(a, "{\"script\":\"/bin/sh\",\"log_file\":true,\"out_file\":\"o.log\",\"disable_logs\":\"true\"}"), ctx);
+    try std.testing.expect(off.disable_logs and off.pm_log_path == null);
+    try std.testing.expectEqualStrings("/dev/null", off.pm_out_log_path.?);
+    // A file where a parent folder should be.
+    try sys.writeFileAtomic(a, try a.print("{s}/taken", .{dir}), "");
+    try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"script\":\"/bin/sh\",\"out_file\":\"taken/sub/out.log\"}"), ctx));
+    try std.testing.expectEqualStrings(try a.print("Could not create folder {s}/taken/sub", .{dir}), err_msg);
+}
+
+test "loadFile reads JSON and YAML files and names the failing file" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmpl = "/tmp/rtz-config-XXXXXX".*;
+    const dir = std.mem.span(mkdtemp(&tmpl) orelse return error.SkipZigTest);
+    defer _ = sys.captureOutput(a, &.{ "/bin/rm", "-rf", dir }) catch {};
+    var env: std.process.Environ.Map = .init(a);
+    var ctx = try testCtx(a, &env);
+    ctx.cwd = dir;
+    try sys.writeFileAtomic(a, try a.print("{s}/eco.json", .{dir}), "{\"apps\":[{\"script\":\"a.js\"}]}");
+    try sys.writeFileAtomic(a, try a.print("{s}/eco.yml", .{dir}), "apps:\n  - script: b.js\n    instances: 2\n");
+    try sys.writeFileAtomic(a, try a.print("{s}/bad.json", .{dir}), "{apps");
+    try sys.writeFileAtomic(a, try a.print("{s}/bad.yaml", .{dir}), "apps:\n  - &x 1\n");
+    const j = try loadFile(a, "eco.json", ctx);
+    try std.testing.expectEqualStrings("a.js", (try appsOf(&j))[0].object.get("script").?.string);
+    const y = try loadFile(a, "eco.yml", ctx);
+    try std.testing.expectEqual(@as(i64, 2), (try appsOf(&y))[0].object.get("instances").?.integer);
+    try std.testing.expectError(error.Invalid, loadFile(a, "bad.json", ctx));
+    try std.testing.expectEqualStrings(try a.print("File {s}/bad.json malformated", .{dir}), err_msg);
+    try std.testing.expectError(error.Invalid, loadFile(a, "bad.yaml", ctx));
+    try std.testing.expect(std.mem.startsWith(u8, err_msg, try a.print("File {s}/bad.yaml malformated: line 2: ", .{dir})));
+    try std.testing.expectError(error.Invalid, loadFile(a, "missing.json", ctx));
+    try std.testing.expectEqualStrings(try a.print("File {s}/missing.json not found", .{dir}), err_msg);
+    // JavaScript configs need node on PATH.
+    try env.put("PATH", dir);
+    try std.testing.expectError(error.Invalid, loadFile(a, "eco.config.js", ctx));
+    try std.testing.expectEqualStrings(try a.print("{s}/eco.config.js needs node to evaluate; install node or use a JSON config", .{dir}), err_msg);
+}
+
+extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+
 test "appsOf accepts the three ecosystem shapes" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

@@ -597,3 +597,69 @@ test "left/right cycle the boards and keys act on the focused one" {
     try std.testing.expectEqual(Board.list, st.focus);
     try std.testing.expect(handleKeys(&st, &logs, "q"));
 }
+
+test "up/down move the selection on the list board and page keys page logs" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var procs: [3]Value = undefined;
+    for (&procs, [_]i64{ 4, 9, 2 }) |*p, id| {
+        var o: std.json.ObjectMap = .empty;
+        try o.put(arena.allocator(), "pm_id", .{ .integer = id });
+        p.* = .{ .object = o };
+    }
+    var logs: Logs = .{ .max = 100 };
+    defer logs.deinit();
+    for (0..40) |_| try logs.push(9, "api", true, "line");
+    var st: State = .{ .procs = &procs, .rows = 10, .scroll = 5, .meta_scroll = 2 };
+    // Up at the top stays put; down selects the next app by pm_id and resets scrolling.
+    _ = handleKeys(&st, &logs, "\x1b[A\x1b[B");
+    try std.testing.expectEqual(@as(usize, 1), st.selected);
+    try std.testing.expectEqual(@as(?i64, 9), st.selected_id);
+    try std.testing.expectEqual(@as(usize, 0), st.scroll);
+    try std.testing.expectEqual(@as(usize, 0), st.meta_scroll);
+    _ = handleKeys(&st, &logs, "\x1b[B\x1b[B\x1b[B");
+    try std.testing.expectEqual(@as(?i64, 2), st.selected_id);
+    _ = handleKeys(&st, &logs, "\x1b[A");
+    try std.testing.expectEqual(@as(?i64, 9), st.selected_id);
+    // On the logs board a page is logRows() lines: 10 rows * 70% - 2 borders = 5.
+    st.focus = .logs;
+    _ = handleKeys(&st, &logs, "\x1b[6~\x1b[6~");
+    try std.testing.expectEqual(@as(usize, 10), st.scroll);
+    _ = handleKeys(&st, &logs, "\x1b[1;5A");
+    try std.testing.expectEqual(@as(usize, 5), st.scroll);
+    _ = handleKeys(&st, &logs, "\x1b[1;5B\x1b[1;5B\x1b[1;5B\x1b[1;5B\x1b[1;5B\x1b[1;5B\x1b[1;5B\x1b[1;5B");
+    try std.testing.expectEqual(@as(usize, 39), st.scroll);
+    _ = handleKeys(&st, &logs, "\x1b[5~\x1b[5~\x1b[5~\x1b[5~\x1b[5~\x1b[5~\x1b[5~\x1b[5~\x1b[5~");
+    try std.testing.expectEqual(@as(usize, 0), st.scroll);
+    // Metrics ignore up/down; other ESC sequences are skipped, a lone ESC and Ctrl-C quit.
+    st.focus = .metrics;
+    try std.testing.expect(!handleKeys(&st, &logs, "\x1b[B\x1bOx\x1b[1;2Cz"));
+    try std.testing.expectEqual(Board.metrics, st.focus);
+    try std.testing.expect(handleKeys(&st, &logs, "\x1b"));
+    try std.testing.expect(handleKeys(&st, &logs, "x\x03"));
+}
+
+test "logs keep the newest max lines per app and drop empty ones" {
+    var logs: Logs = .{ .max = 2 };
+    defer logs.deinit();
+    for ([_][]const u8{ "one", "two", "\x1b[2K", "three" }) |line| try logs.push(1, "web", false, line);
+    try logs.push(2, "worker", true, "oops");
+    const web = logs.by_id.get(1).?.items;
+    try std.testing.expectEqual(@as(usize, 2), web.len);
+    try std.testing.expectEqualStrings("\x1b[32mweb\x1b[39m > two", web[0]);
+    try std.testing.expectEqualStrings("\x1b[32mweb\x1b[39m > three", web[1]);
+    try std.testing.expectEqualStrings("\x1b[31mworker\x1b[39m > oops", logs.by_id.get(2).?.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), logs.count(3));
+}
+
+test "sanitize drops non-color escapes of every kind" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    // Charset select (ESC ( B), cursor moves with private params, an OSC ended
+    // by ESC \, DEL, and a CSI cut off at the end of the line.
+    try sanitize(&out, "a\x1b(Bb\x1b[?25lc\x1b]8;;http://x\x1b\\d\x7fe\x1b[3");
+    try std.testing.expectEqualStrings("abcde", out.items);
+    out.clearRetainingCapacity();
+    try sanitize(&out, "x\x1b");
+    try std.testing.expectEqualStrings("x", out.items);
+}

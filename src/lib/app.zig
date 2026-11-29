@@ -205,6 +205,12 @@ test "durations and sizes" {
     try std.testing.expectEqual(@as(u64, 300 * 1024 * 1024), try parseSize("300M"));
     try std.testing.expectEqual(@as(u64, 2048), try parseSize("2k"));
     try std.testing.expectEqual(@as(u64, 4096), try parseSize("4096"));
+    try std.testing.expectEqual(@as(u64, 3 << 30), try parseSize(" 3G "));
+    try std.testing.expectError(error.InvalidCharacter, parseSize(""));
+    try std.testing.expectError(error.InvalidCharacter, parseSize("xM"));
+    try std.testing.expectEqual(@as(u64, 3_600_000), try parseDuration(" 1h "));
+    // "ms" is checked before "s" and "m": "5ms" is not five minutes.
+    try std.testing.expectEqual(@as(u64, 5), try parseDuration("5ms"));
 }
 
 test "splitArgs honours quotes" {
@@ -214,6 +220,12 @@ test "splitArgs honours quotes" {
     const want = [_][]const u8{ "--port", "80", "a b", "c \"d\"", "e f", "" };
     try std.testing.expectEqual(want.len, got.len);
     for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
+    // Single quotes keep backslashes; quotes join words; an open quote runs to the end.
+    const more = try splitArgs(arena.allocator(), "'a\\b'c\"d e\" \"open quote");
+    const want2 = [_][]const u8{ "a\\bcd e", "open quote" };
+    try std.testing.expectEqual(want2.len, more.len);
+    for (want2, more) |w, g| try std.testing.expectEqualStrings(w, g);
+    try std.testing.expectEqual(@as(usize, 0), (try splitArgs(arena.allocator(), " \t ")).len);
 }
 
 test "filter_env follows pm2's filterShellEnv" {

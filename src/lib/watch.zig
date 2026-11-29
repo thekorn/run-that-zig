@@ -384,6 +384,42 @@ test "watcher reports changes recursively and skips ignored paths" {
     try std.testing.expectEqualStrings("src/new/conf.json", only.drain().?);
 }
 
+test "watch roots outside cwd and a directory deleted then recreated" {
+    const gpa = std.testing.allocator;
+    var tmpl = "/tmp/rtz-watch-XXXXXX".*;
+    const dir = std.mem.span(mkdtemp(&tmpl) orelse return error.SkipZigTest);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    defer _ = sys.captureOutput(a, &.{ "/bin/rm", "-rf", dir }) catch {};
+    const conf = try a.print("{s}/etc", .{dir});
+    const app_dir = try a.print("{s}/app", .{dir});
+    try sys.mkdirP(gpa, try a.print("{s}/lib", .{app_dir}));
+    try sys.mkdirP(gpa, conf);
+
+    // Nothing to watch when no root exists.
+    try std.testing.expectError(error.NothingToWatch, Watcher.create(gpa, app_dir, &.{try a.print("{s}/missing", .{dir})}, null, &.{}, &.{}));
+
+    // Explicit roots: a path below cwd is reported relative, one outside absolute.
+    const w = try Watcher.create(gpa, app_dir, &.{ try a.print("{s}/lib", .{app_dir}), conf }, null, &.{}, &.{});
+    defer w.destroy(gpa);
+    try touch(gpa, "{s}/etc/app.conf", dir);
+    try std.testing.expectEqualStrings(try a.print("{s}/app.conf", .{conf}), w.drain().?);
+    try touch(gpa, "{s}/app/top.js", dir);
+    try std.testing.expect(w.drain() == null);
+
+    // A watched directory removed and created again is watched again.
+    const sub = try a.print("{s}/lib/sub", .{app_dir});
+    try sys.mkdirP(gpa, sub);
+    try std.testing.expectEqualStrings("lib/sub", w.drain().?);
+    _ = try sys.captureOutput(a, &.{ "/bin/rm", "-rf", sub });
+    try std.testing.expectEqualStrings("lib/sub", w.drain().?);
+    try sys.mkdirP(gpa, sub);
+    try std.testing.expectEqualStrings("lib/sub", w.drain().?);
+    try touch(gpa, "{s}/app/lib/sub/x.js", dir);
+    try std.testing.expectEqualStrings("lib/sub/x.js", w.drain().?);
+}
+
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 
 fn touch(gpa: Allocator, comptime fmt: []const u8, dir: []const u8) !void {

@@ -655,3 +655,101 @@ test "rotation copies, gzips, empties and retains" {
         try testing.expectEqual(k.there, sys.exists(p));
     }
 }
+
+test "settings read the JSON types install writes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const conf = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"max_size":"2G","retain":3,"compress":true,"workerInterval":0.5,"dateFormat":"YYYY","rotateInterval":"*/5 * * * *","TZ":""}
+    , .{});
+    const s = try Settings.parse(a, conf);
+    try testing.expectEqual(2 << 30, s.max_size.?);
+    try testing.expectEqual(3, s.retain.?);
+    try testing.expect(s.compress);
+    // parseInt("0.5") is 0, and the worker runs at least every second.
+    try testing.expectEqual(1000, s.worker_interval_ms);
+    try testing.expectEqualStrings("YYYY", s.date_format);
+    try testing.expectEqual(@as(?i64, 300), s.cron.?.next(1));
+    try testing.expectEqual(null, s.tz);
+    // Not an object, or a negative retain: defaults and keep-all.
+    try testing.expectEqual(30, (try Settings.parse(a, .{ .integer = 1 })).retain.?);
+    const neg = try std.json.parseFromSliceLeaky(Value, a, "{\"retain\":\"-1\",\"max_size\":\"-5K\",\"compress\":null}", .{});
+    const n = try Settings.parse(a, neg);
+    try testing.expectEqual(null, n.retain);
+    try testing.expectEqual(null, n.max_size);
+    try testing.expect(!n.compress);
+}
+
+test "rotation runs only while the module is installed" {
+    var r: Rotator = .init(testing.allocator);
+    defer r.arena.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    r.configure(try std.json.parseFromSliceLeaky(Value, a, "{\"pm2-logrotate\":{\"workerInterval\":\"60\"}}", .{}));
+    try testing.expect(!r.enabled);
+    try testing.expectEqual(null, r.due());
+    r.configure(try std.json.parseFromSliceLeaky(Value, a,
+        \\{"module-db-v2":{"pm2-logrotate":{}},"pm2-logrotate":{"workerInterval":"60","rotateInterval":"0 0 1 1 *"}}
+    , .{}));
+    try testing.expect(r.enabled);
+    try testing.expectEqual(60_000, r.settings.worker_interval_ms);
+    // The first checks are a worker interval and the next 1 January away.
+    try testing.expectEqual(null, r.due());
+    r.next_check = 0;
+    const d = r.due().?;
+    try testing.expect(d.worker and !d.cron);
+    try testing.expect(r.next_check > sys.monotonicMs());
+    r.next_cron = 0;
+    try testing.expect(r.due().?.cron);
+    try testing.expect(r.next_cron.? > @divFloor(sys.realtimeMs(), 1000));
+    r.configure(null);
+    try testing.expect(!r.enabled and r.next_cron == null);
+}
+
+test "rotation by size, without gzip, named in the configured zone" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try a.printSentinel("/tmp/rtz-rotate-size-{d}", .{c.getpid()}, 0);
+    try sys.mkdirP(gpa, dir);
+    const rm = try a.printSentinel("rm -rf {s}", .{dir}, 0);
+    defer _ = system(rm.ptr);
+    const log = try a.printSentinel("{s}/web.log", .{dir}, 0);
+    var r: Rotator = .init(gpa);
+    defer r.arena.deinit();
+    r.enabled = true;
+    // Etc/GMT-14 is UTC+14, so the year differs from UTC's only on 31 Dec;
+    // compare with the same zone instead of hard-coding it.
+    r.settings = .{ .max_size = 4, .retain = null, .date_format = "YYYY", .tz = "Etc/GMT-14" };
+    const year = partsInZone(gpa, "Etc/GMT-14", sys.realtimeMs()).year;
+    const archive = try a.printSentinel("{s}/web__{d}.log", .{ dir, year }, 0);
+
+    // Empty and under-size files stay; /dev/null and missing files are ignored.
+    try sys.writeFileAtomic(gpa, log, "");
+    r.rotateFile(gpa, log, true);
+    try sys.writeFileAtomic(gpa, log, "abc");
+    r.rotateFile(gpa, log, false);
+    r.rotateFile(gpa, "/dev/null", true);
+    r.rotateFile(gpa, try a.printSentinel("{s}/missing.log", .{dir}, 0), true);
+    try testing.expect(!sys.exists(archive));
+
+    // At max_size the copy is plain text and the log is emptied.
+    try sys.writeFileAtomic(gpa, log, "abcd");
+    r.rotateFile(gpa, log, false);
+    try testing.expectEqualStrings("abcd", try sys.readFileAlloc(a, archive, 64));
+    try testing.expectEqualStrings("", try sys.readFileAlloc(a, log, 64));
+
+    // When the archive cannot be written, the log keeps its lines.
+    try sys.writeFileAtomic(gpa, log, "efgh");
+    _ = c.unlink(archive.ptr);
+    try sys.mkdirP(gpa, archive);
+    r.rotateFile(gpa, log, true);
+    try testing.expectEqualStrings("efgh", try sys.readFileAlloc(a, log, 64));
+    // A size limit that is not a number never rotates by size.
+    r.settings.max_size = null;
+    r.rotateFile(gpa, log, false);
+    try testing.expectEqualStrings("efgh", try sys.readFileAlloc(a, log, 64));
+}
