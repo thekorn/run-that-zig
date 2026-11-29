@@ -79,7 +79,7 @@ Supported commands: `start`, `stop`, `restart`, `reload`, `delete`, `list`
 `flush`, `reloadLogs`, `save`, `resurrect`, `reset`, `sendSignal`, `pid`,
 `scale`, `startup`, `unstartup`, `ping`, `kill`, `startOrRestart`,
 `startOrReload`, `startOrGracefulReload`, `cleardump`, `id`, `env`, `update`,
-`send`, `attach`, `ecosystem` (`init`), `serve` (`expose`), `report`, `slist` (`sysinfos`), `examples`, and the module commands
+`send`, `attach`, `ecosystem` (`init`), `serve` (`expose`), `report`, `slist` (`sysinfos`), `examples`, `deploy`, and the module commands
 `install`, `uninstall`, `set`, `multiset`, `unset`, `get`, `conf`, `config`. Run `rtz help` for the start options.
 
 Targets work as in pm2: an id, a name, a namespace, `all`, or a config file.
@@ -188,6 +188,23 @@ host metrics pm2's SysMetrics collects (CPU, RAM, network, disk I/O and
 filesystem usage) in the same shape. Rates come from two samples 500 ms
 apart, where pm2's daemon reuses its previous sample; on macOS only RAM and
 filesystems are reported.
+
+`rtz deploy [file] <env> [command]` deploys from git with the ecosystem
+file's `deploy.<env>` section, as pm2 does: `setup` clones `repo` into
+`path/source` and links `path/current`, a plain `rtz deploy <env>` (or
+`update`, or `ref <ref>`) fetches, resets to `ref`, records the commit in
+`path/.deploys` and runs `post-deploy` (by default
+`rtz startOrRestart <file> --env <env>`), and `revert [n]`, `curr`, `prev`,
+`list` and `exec <cmd>` work as in pm2. The keys are pm2's: `user`, `host`
+(one or a list, deployed in turn), `port`, `key`, `ssh_options`,
+`forward-agent`, `needs_tty`, `fetch: "fast"`, `env` (exported for
+`post-deploy`) and the `pre-setup`, `post-setup`, `pre-deploy-local`,
+`pre-deploy` and `post-deploy` hooks. Without `--force`, a deploy refuses
+uncommitted or unpushed local changes. pm2 runs visionmedia/deploy's shell
+script; rtz runs the same commands itself, over `ssh`, or through local
+`bash` when the host is `localhost`, and logs them to
+`/tmp/rtz-deploy-$USER.log`. Hosts need `bash` and `git`, and `rtz` on their
+PATH for the default `post-deploy`.
 
 `rtz monit` (or `dashboard`, `dash`) is pm2's terminal dashboard: the process
 list with memory, CPU and status, the selected app's logs newest first, its

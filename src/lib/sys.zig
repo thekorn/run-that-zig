@@ -328,7 +328,13 @@ pub fn captureOutput(a: std.mem.Allocator, args: []const []const u8) ![]u8 {
 
 /// Runs `/bin/sh -c cmd` with this process's stdio; returns its exit code.
 pub fn runShell(a: std.mem.Allocator, cmd: []const u8) !u8 {
-    const argv = try toArgv(a, &.{ "/bin/sh", "-c", cmd });
+    return runArgv(a, &.{ "/bin/sh", "-c", cmd });
+}
+
+/// Runs argv[0] (an absolute path) with this process's stdio; returns its
+/// exit code, or 128 when a signal ended it.
+pub fn runArgv(a: std.mem.Allocator, args: []const []const u8) !u8 {
+    const argv = try toArgv(a, args);
     const pid = c.fork();
     if (pid < 0) return error.SysCall;
     if (pid == 0) {

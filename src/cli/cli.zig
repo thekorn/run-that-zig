@@ -16,6 +16,7 @@ const startup = lib.startup;
 const serve = @import("serve.zig");
 const sysmetrics = @import("sysmetrics.zig");
 const regex = @import("regex.zig");
+const deploy = @import("deploy.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -735,6 +736,8 @@ const usage =
     \\  report                             print a report to paste in an issue
     \\  slist|sysinfos [-t|--tree]         print the host's metrics
     \\  ecosystem|init [simple]            write a sample ecosystem.config.js here
+    \\  deploy [file] <env> [command]      deploy an app from git with the file's deploy section
+    \\                                     (setup, update, revert [n], curr, prev, exec <cmd>, list)
     \\  startup [systemd|openrc|launchd]   run `rtz resurrect` at boot
     \\  unstartup [systemd|openrc|launchd] remove the boot script
     \\  ping                               ping the daemon, starting it if needed
@@ -828,6 +831,8 @@ fn runCommand(a: Allocator, argv: []const []const u8, env: *const std.process.En
 
     var cwd_buf: [4096]u8 = undefined;
     const cwd = if (c.getcwd(&cwd_buf, cwd_buf.len)) |p| try a.dupe(u8, std.mem.span(@as([*:0]u8, @ptrCast(p)))) else "/";
+    // pm2 hands deploy its arguments unparsed.
+    if (std.mem.eql(u8, cmd, "deploy")) return deploy.run(a, argv[1..], .{ .cwd = cwd, .env = env, .home = home });
     var out: Out = .{ .aw = .init(a) };
     defer out.flush();
     const x: Ctx = .{ .a = a, .env = env, .home = home, .cwd = cwd, .p = try parseArgs(a, argv[1..]), .out = &out };

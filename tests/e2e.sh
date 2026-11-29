@@ -669,6 +669,43 @@ check "kill_retry_time sets the poll interval" "yes" sh -c "grep -q 'retrying in
 rtz delete tree3 >/dev/null
 rm -f tree2.log tree3.log tree3.json stubborn-child.sh
 
+# --- deploy: pm2's deploy flow against a local bare repo (host localhost) ---
+DEP=$WORK/deploy; mkdir -p "$DEP/src"
+(
+  cd "$DEP/src" && git init -q -b main . && git config user.email e2e@rtz && git config user.name e2e
+  echo v1 > version.txt
+  printf '#!/bin/sh\necho "running $(cat version.txt) $GREETING"\nsleep 1000\n' > app.sh && chmod +x app.sh
+  cat > ecosystem.json <<EOT
+{"apps":[{"name":"deployed","script":"./app.sh","env_local":{"GREETING":"hello"}}],
+ "deploy":{"local":{"host":"localhost","repo":"$DEP/bare.git","ref":"origin/main","path":"$DEP/target"},
+           "broken":{"host":"localhost","path":"$DEP/target","ref":"origin/main"}}}
+EOT
+  git add . && git commit -qm one && git clone -q --bare . ../bare.git && git remote add origin ../bare.git && git fetch -q origin
+  git clone -q ../bare.git ../work
+) >/dev/null 2>&1
+cd "$DEP/work"
+# The default post-deploy runs `rtz startOrRestart`, so rtz must be on PATH.
+dep() { PATH="$(dirname "$RTZ"):$PATH" "$RTZ" deploy "$@" 2>&1; }
+out=$(dep ecosystem.json local setup)
+check "deploy setup clones the repo and links current" "--> Success v1" echo "$(tail -1 <<<"$out") $(cat "$DEP/target/current/version.txt")"
+out=$(dep local)
+check "deploy runs the default post-deploy (rtz startOrRestart --env)" "--> Success" tail -1 <<<"$out"
+wait_for "the deployed app runs" '.[] | select(.name=="deployed") | .pm2_env.status' online
+wait_log "$RTZ_HOME/logs/deployed-out.log" "running v1"
+check "the deployed app runs from the deployed tree with its env block" "running v1 hello" head -1 "$RTZ_HOME/logs/deployed-out.log"
+(cd "$DEP/src" && echo v2 > version.txt && git commit -qam two && git push -q origin main) >/dev/null 2>&1
+dep local >/dev/null
+check "deploy updates to the new ref" "$(git -C "$DEP/src" rev-parse --short HEAD)" sed -n 3p <<<"$(dep local curr)"
+check "deploy list numbers deploys newest first" "1	$(git -C "$DEP/src" rev-parse HEAD~1)" sed -n 4p <<<"$(dep local list)"
+dep local revert 1 >/dev/null
+check "deploy revert 1 goes back to the previous deploy" "v1" sed -n 3p <<<"$(dep local exec cat version.txt)"
+echo dirty >> version.txt
+check "deploy refuses uncommitted changes" "  commit or stash your changes before deploying" grep -m1 commit <<<"$(dep local)"
+git checkout -q version.txt
+check "deploy of an undefined env fails" "nope environment is not defined in ecosystem.json file" dep nope
+check "deploy validates required settings" "Deploy failed Missing required property: repo" echo $(dep broken)
+cd "$WORK"; rtz delete deployed >/dev/null
+
 # --- daemon survives SIGTERM gracefully ------------------------------------
 dpid=$(cat "$RTZ_HOME/rtz.pid")
 apppid=$(field '.[] | select(.name=="eco-b") | .pid')
