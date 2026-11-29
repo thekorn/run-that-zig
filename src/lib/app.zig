@@ -104,6 +104,12 @@ pub fn isContainer(cfg: AppConfig) bool {
     return cfg.container_engine != null;
 }
 
+/// A container app whose command is node, which rtz's preload (cluster
+/// mode, IPC) can be loaded into over its bind-mounted socket.
+pub fn isContainerNode(cfg: AppConfig) bool {
+    return isContainer(cfg) and std.mem.startsWith(u8, std.Io.Dir.path.basename(cfg.pm_exec_path), "node");
+}
+
 /// Node or Bun, the runtimes rtz's preload (cluster mode, IPC) works in.
 pub fn isJsRuntime(interp: []const u8) bool {
     const base = std.Io.Dir.path.basename(interp);

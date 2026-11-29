@@ -229,6 +229,22 @@ pub fn listenUnix(path: []const u8) !fd_t {
     return fd;
 }
 
+/// Sends `bytes` with `fd` attached (SCM_RIGHTS) on a unix stream socket.
+/// Linux only: container apps in cluster mode receive their shared listening
+/// socket this way.
+pub fn sendFd(sock: fd_t, fd: fd_t, bytes: []const u8) !void {
+    if (builtin.os.tag != .linux) return error.Unsupported;
+    const linux = std.os.linux;
+    const Control = extern struct { hdr: linux.cmsghdr, fd: fd_t, pad: u32 = 0 };
+    const control: Control = .{ .hdr = .{ .len = @sizeOf(linux.cmsghdr) + @sizeOf(fd_t), .level = c.SOL.SOCKET, .type = linux.SCM.RIGHTS }, .fd = fd };
+    const iov = [1]std.posix.iovec_const{.{ .base = bytes.ptr, .len = bytes.len }};
+    const msg: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &control, .controllen = @sizeOf(Control), .flags = 0 };
+    while (true) {
+        if (c.sendmsg(sock, @ptrCast(&msg), 0) == bytes.len) return;
+        if (errno() != .INTR) return error.SysCall;
+    }
+}
+
 /// A listening TCP socket on every address, as Node's listen(port): IPv6
 /// with IPv4 mapped in, or IPv4 only where IPv6 is unavailable.
 pub fn listenTcp(port: u16) !fd_t {

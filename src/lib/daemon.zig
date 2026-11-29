@@ -100,6 +100,24 @@ const Proc = struct {
     /// The stop escalated to `<engine> kill`: SIGKILL to the client would
     /// leave the container running.
     container_killed: bool = false,
+    /// During a rolling reload of a container app: the old process's container.
+    old_container_id: [64]u8 = undefined,
+    old_container_id_len: usize = 0,
+    /// Container apps with rtz's preload (node in cluster mode or with
+    /// shutdown_with_message): a directory with a unix socket and the preload,
+    /// mounted at /rtz. The preload connects to the socket, which becomes the
+    /// app's channel; in cluster mode the daemon sends the shared listening
+    /// socket over it, as an inherited descriptor cannot reach a container.
+    ipc_dir: [:0]const u8 = "",
+    ipc_listen_fd: c.fd_t = -1,
+
+    /// A reload's new process failed: the old one's container is current again.
+    fn restoreOldContainer(p: *Proc) void {
+        @memcpy(p.container_id[0..p.old_container_id_len], p.old_container_id[0..p.old_container_id_len]);
+        p.container_id_len = p.old_container_id_len;
+        p.cgroup_len = 0;
+        p.cgroup_tries = 0;
+    }
 };
 
 const Stream = struct {
@@ -260,6 +278,7 @@ pub const Daemon = struct {
     }
 
     fn teardown(d: *Daemon) void {
+        for (d.procs.items) |p| d.closeIpc(p);
         _ = c.unlink(d.home.sock.ptr);
         _ = c.unlink(d.home.pid_file.ptr);
         dlog("daemon exited", .{});
@@ -272,6 +291,8 @@ pub const Daemon = struct {
         defer pfds.deinit(d.gpa);
         var watch_ids: std.ArrayList(u32) = .empty;
         defer watch_ids.deinit(d.gpa);
+        var ipc_ids: std.ArrayList(u32) = .empty;
+        defer ipc_ids.deinit(d.gpa);
         while (true) {
             pfds.clearRetainingCapacity();
             try pfds.append(d.gpa, .{ .fd = d.listen_fd, .events = c.POLL.IN, .revents = 0 });
@@ -289,6 +310,12 @@ pub const Daemon = struct {
             for (d.procs.items) |p| if (p.watcher) |w| {
                 try pfds.append(d.gpa, .{ .fd = w.fd, .events = c.POLL.IN, .revents = 0 });
                 try watch_ids.append(d.gpa, p.pm_id);
+            };
+            const ipc_base = pfds.items.len;
+            ipc_ids.clearRetainingCapacity();
+            for (d.procs.items) |p| if (p.ipc_listen_fd >= 0) {
+                try pfds.append(d.gpa, .{ .fd = p.ipc_listen_fd, .events = c.POLL.IN, .revents = 0 });
+                try ipc_ids.append(d.gpa, p.pm_id);
             };
 
             const n = c.poll(pfds.items.ptr, @intCast(pfds.items.len), d.pollTimeout());
@@ -315,6 +342,11 @@ pub const Daemon = struct {
                 if (pfds.items[watch_base + k].revents == 0) continue;
                 const p = d.byId(id) orelse continue;
                 if (p.watcher != null and p.watcher.?.fd == pfds.items[watch_base + k].fd) d.onWatchEvent(p);
+            }
+            for (ipc_ids.items, 0..) |id, k| {
+                if (pfds.items[ipc_base + k].revents == 0) continue;
+                const p = d.byId(id) orelse continue;
+                if (p.ipc_listen_fd == pfds.items[ipc_base + k].fd) d.acceptIpc(p);
             }
 
             d.runTimers();
@@ -425,6 +457,7 @@ pub const Daemon = struct {
             p.exit_code = code orelse 0;
             p.pid = p.old_pid;
             p.old_pid = 0;
+            p.restoreOldContainer();
             p.status = .online;
             p.reload = .none;
             p.reload_deadline = null;
@@ -535,7 +568,7 @@ pub const Daemon = struct {
                     },
                     .stopping_old => if (p.old_pid > 0) {
                         dlog("Process with pid {d} still alive after {d}ms, sending it SIGKILL now...", .{ p.old_pid, p.cfg.kill_timeout });
-                        signalApp(p, p.old_pid, .KILL);
+                        d.killOld(p);
                     },
                     .none => {},
                 }
@@ -569,7 +602,7 @@ pub const Daemon = struct {
                     // SIGKILL to the client would leave the container running;
                     // the client exits once the container is gone.
                     dlog("Container of App [{s}:{d}] still alive after {d}ms, running {s} kill now...", .{ p.cfg.name, p.pm_id, p.cfg.kill_timeout, p.cfg.runtime });
-                    d.killContainer(p);
+                    d.killContainer(p, p.container_id[0..p.container_id_len]);
                     p.container_killed = true;
                     p.kill_deadline = now + @as(i64, @intCast(p.cfg.kill_timeout));
                 } else if (p.pid > 0) {
@@ -724,6 +757,8 @@ pub const Daemon = struct {
         }
         const pid_path = if (cfg.pm_pid_path) |s| try idSuffix(a, s, ".pid", p.pm_id) else try a.printSentinel("{s}/{s}-{d}.pid", .{ d.home.pids, safe, p.pm_id }, 0);
         const cid_path = try a.printSentinel("{s}/{s}-{d}.cid", .{ d.home.pids, safe, p.pm_id }, 0);
+        // Short: socket paths are limited to about 100 bytes.
+        const ipc_dir = try a.printSentinel("{s}/ipc/{d}", .{ d.home.root, p.pm_id }, 0);
 
         // The watcher borrows paths from the old config; restart re-creates it.
         d.disableWatch(p);
@@ -737,6 +772,7 @@ pub const Daemon = struct {
         p.log_path = log_path;
         p.pid_path = pid_path;
         p.cid_path = cid_path;
+        p.ipc_dir = ipc_dir;
         // As pm2's registerCron, a new config re-registers the job.
         p.cron = if (cfg.cron_restart) |pat| logrotate.Cron.parse(app.cronAlias(pat)) catch null else null;
         p.next_cron = if (p.cron) |cr| cr.next(@divFloor(sys.realtimeMs(), 1000)) else null;
@@ -770,6 +806,7 @@ pub const Daemon = struct {
 
     fn removeProc(d: *Daemon, p: *Proc) void {
         defer d.releaseListeners();
+        d.closeIpc(p);
         d.publishProcess(p, "delete");
         d.disableWatch(p);
         d.closeLogs(p);
@@ -821,8 +858,11 @@ pub const Daemon = struct {
         const direct = std.mem.eql(u8, p.cfg.exec_interpreter, "none");
         // The preload's channel on fd 3: every cluster instance, and fork-mode
         // Node/Bun apps that are stopped with a message.
-        const ipc = cluster or (p.cfg.shutdown_with_message and !direct and app.isJsRuntime(p.cfg.exec_interpreter));
         const container = app.isContainer(p.cfg);
+        const ipc = !container and (cluster or (p.cfg.shutdown_with_message and !direct and app.isJsRuntime(p.cfg.exec_interpreter)));
+        // The same channel for a node container, over the socket in ipc_dir.
+        const container_ipc = usesContainerIpc(p);
+        if (container_ipc) try d.openIpc(p);
         if (!container) {
             if (!direct) {
                 try argv.append(a, try sys.dupeZ(a, p.cfg.exec_interpreter));
@@ -850,10 +890,14 @@ pub const Daemon = struct {
             try env.put(a, iv, try a.print("{d}", .{base + p.instance}));
         }
         if (ipc) try env.put(a, "RTZ_IPC_FD", "3");
+        if (container_ipc) try env.put(a, "RTZ_IPC_PATH", container_ipc_path);
         if (cluster) try env.put(a, "RTZ_CLUSTER", "1");
-        const shared_fd: c.fd_t = if (cluster) d.sharedSocket(p) else -1;
-        if (shared_fd >= 0) {
-            try env.put(a, "RTZ_LISTEN_FD", "4");
+        // A container gets the socket over its channel when it connects; bound
+        // here all the same, so the port is held from the start.
+        const bound_fd: c.fd_t = if (cluster) d.sharedSocket(p) else -1;
+        const shared_fd: c.fd_t = if (container) -1 else bound_fd;
+        if (shared_fd >= 0) try env.put(a, "RTZ_LISTEN_FD", "4");
+        if (bound_fd >= 0) {
             try env.put(a, "RTZ_LISTEN_PORT", p.cfg.env.map.get("PORT").?);
         }
         try env.put(a, "RTZ_HOME", d.home.root);
@@ -990,9 +1034,12 @@ pub const Daemon = struct {
         try words.appendSlice(a, &.{ "--label", try a.print("rtz.name={s}", .{cfg.name}) });
         try words.appendSlice(a, &.{ "--label", try a.print("rtz.pm_id={d}", .{p.pm_id}) });
         for (env.keys()) |k| try words.appendSlice(a, &.{ "-e", k });
+        const ipc = usesContainerIpc(p);
+        if (ipc) try words.appendSlice(a, &.{ "-v", try a.print("{s}:{s}", .{ p.ipc_dir, container_ipc_dir }) });
         try words.appendSlice(a, cfg.container_args);
         try words.append(a, cfg.image.?);
         if (cfg.pm_exec_path.len > 0) try words.append(a, cfg.pm_exec_path);
+        if (ipc) try words.appendSlice(a, &.{ "-r", container_preload });
         try words.appendSlice(a, cfg.args);
         for (words.items) |w| try argv.append(a, try sys.dupeZ(a, w));
         try argv.append(a, null);
@@ -1059,14 +1106,72 @@ pub const Daemon = struct {
         return .{ .cpu_ns = usage_usec * std.time.ns_per_us, .rss_bytes = mem };
     }
 
+    /// The listening socket in ipc_dir, with the preload next to it. Kept
+    /// across restarts; anyone may connect, as the container's user can be
+    /// anyone and only this app's container mounts the directory.
+    fn openIpc(d: *Daemon, p: *Proc) !void {
+        if (p.ipc_listen_fd >= 0) return;
+        var scratch: std.heap.ArenaAllocator = .init(d.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        try sys.mkdirP(a, p.ipc_dir);
+        _ = c.chmod(p.ipc_dir.ptr, 0o755);
+        try sys.writeFileAtomic(a, try a.print("{s}/rtz-cluster.js", .{p.ipc_dir}), cluster_preload);
+        const sock = try a.printSentinel("{s}/rtz.sock", .{p.ipc_dir}, 0);
+        _ = c.unlink(sock.ptr);
+        p.ipc_listen_fd = sys.listenUnix(sock) catch |e| return d.fail("could not listen on {s}: {s}", .{ sock, @errorName(e) });
+        _ = c.chmod(sock.ptr, 0o666);
+    }
+
+    fn closeIpc(d: *Daemon, p: *Proc) void {
+        if (p.ipc_listen_fd < 0) return;
+        sys.close(p.ipc_listen_fd);
+        p.ipc_listen_fd = -1;
+        var buf: [600]u8 = undefined;
+        for ([_][]const u8{ "rtz.sock", "rtz-cluster.js" }) |f| {
+            const path = std.mem.printSentinel(&buf, "{s}/{s}", .{ p.ipc_dir, f }, 0) catch continue;
+            _ = c.unlink(path.ptr);
+        }
+        _ = c.rmdir(p.ipc_dir.ptr);
+        _ = d;
+    }
+
+    /// The preload of the app's current process connected: the connection
+    /// is its channel, and in cluster mode the first line, empty, carries
+    /// the shared listening socket.
+    fn acceptIpc(d: *Daemon, p: *Proc) void {
+        while (sys.acceptNonBlocking(p.ipc_listen_fd)) |fd| {
+            if (p.pid <= 0) {
+                sys.close(fd);
+                continue;
+            }
+            const shared = if (isCluster(p)) d.sharedSocket(p) else -1;
+            const ok = if (shared >= 0) (if (sys.sendFd(fd, shared, "\n")) |_| true else |_| false) else c.write(fd, "\n", 1) == 1;
+            if (!ok) {
+                dlog("App [{s}:{d}] could not be sent its channel", .{ p.cfg.name, p.pm_id });
+                sys.close(fd);
+                continue;
+            }
+            d.streams.append(d.gpa, .{ .fd = fd, .pm_id = p.pm_id, .pid = p.pid, .kind = .msg }) catch sys.close(fd);
+        }
+    }
+
+    /// Kills the old process of a rolling reload; for a container app, its
+    /// container, which SIGKILL to the client would leave running.
+    fn killOld(d: *Daemon, p: *Proc) void {
+        if (app.isContainer(p.cfg) and p.old_container_id_len > 0) {
+            d.killContainer(p, p.old_container_id[0..p.old_container_id_len]);
+        } else signalApp(p, p.old_pid, .KILL);
+    }
+
     /// Runs `<engine> kill <id>` without waiting; reap ignores its exit.
-    fn killContainer(d: *Daemon, p: *Proc) void {
+    fn killContainer(d: *Daemon, p: *Proc, id: []const u8) void {
         _ = d;
         const engine = p.cfg.container_engine.?;
         var eb: [1024]u8 = undefined;
         var ib: [72]u8 = undefined;
         const engine_z = std.mem.printSentinel(&eb, "{s}", .{engine}, 0) catch return;
-        const id_z = std.mem.printSentinel(&ib, "{s}", .{p.container_id[0..p.container_id_len]}, 0) catch return;
+        const id_z = std.mem.printSentinel(&ib, "{s}", .{id}, 0) catch return;
         const argv = [_:null]?[*:0]const u8{ engine_z, "kill", id_z };
         const pid = c.fork();
         if (pid != 0) return;
@@ -1084,9 +1189,7 @@ pub const Daemon = struct {
         if (p.group_pid > 0) return;
         p.restart_at = null;
         // A stop during a reload ends it: the old process goes at once.
-        if (p.old_pid > 0) {
-            signalApp(p, p.old_pid, .KILL);
-        }
+        if (p.old_pid > 0) d.killOld(p);
         p.reload = .none;
         p.reload_deadline = null;
         if (std.mem.findScalar(u32, d.reload_queue.items, p.pm_id)) |i| _ = d.reload_queue.orderedRemove(i);
@@ -1261,6 +1364,8 @@ pub const Daemon = struct {
         dlog("-reload- Starting a new process for App [{s}:{d}]", .{ p.cfg.name, p.pm_id });
         p.old_pid = p.pid;
         p.pid = 0;
+        @memcpy(p.old_container_id[0..p.container_id_len], p.container_id[0..p.container_id_len]);
+        p.old_container_id_len = p.container_id_len;
         p.restart_time += 1;
         p.created_at = 0;
         p.unstable_restarts = 0;
@@ -1268,6 +1373,7 @@ pub const Daemon = struct {
         d.launch(p) catch {
             p.pid = p.old_pid;
             p.old_pid = 0;
+            p.restoreOldContainer();
             p.status = .online;
             p.restart_time -= 1;
             return false;
@@ -2031,6 +2137,15 @@ fn signalApp(p: *const Proc, pid: c.pid_t, sig: c.SIG) void {
 
 fn isCluster(p: *const Proc) bool {
     return std.mem.eql(u8, p.cfg.exec_mode, "cluster_mode");
+}
+
+/// Where a container sees ipc_dir, its socket and the preload.
+const container_ipc_dir = "/rtz";
+const container_ipc_path = container_ipc_dir ++ "/rtz.sock";
+const container_preload = container_ipc_dir ++ "/rtz-cluster.js";
+
+fn usesContainerIpc(p: *const Proc) bool {
+    return app.isContainerNode(p.cfg) and (isCluster(p) or p.cfg.shutdown_with_message);
 }
 
 /// pm2's `-[0-9]+\.log$|\.log$` -> `-<id>.log` (and the same for .pid).

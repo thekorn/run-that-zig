@@ -2,6 +2,7 @@
 //! `rtz start`) into the resolved AppConfig the daemon runs. This follows
 //! pm2's Common.prepareAppConf / verifyConfs / resolveInterpreter.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = std.c;
 const sys = @import("sys.zig");
 const app = @import("app.zig");
@@ -241,7 +242,11 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     // any `instances` on a Node/Bun script means cluster mode.
     const instances = try getInstances(a, obj);
     cfg.instances = resolveInstances(instances orelse 1);
-    const js_runtime = app.isJsRuntime(interp);
+    // A container's command is the runtime: node gets rtz's preload.
+    const js_runtime = if (container)
+        std.mem.startsWith(u8, std.Io.Dir.path.basename(exec_path), "node")
+    else
+        app.isJsRuntime(interp);
     var cluster = if (try getString(a, obj, &.{"exec_mode"})) |m| blk: {
         if (std.mem.eql(u8, m, "cluster") or std.mem.eql(u8, m, "cluster_mode")) break :blk true;
         if (std.mem.eql(u8, m, "fork") or std.mem.eql(u8, m, "fork_mode")) break :blk false;
@@ -249,11 +254,14 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     } else instances != null and js_runtime;
     // -x / execute_command: always fork mode.
     if (try getBool(obj, "execute_command") orelse false) cluster = false;
-    if (cluster and container) return invalid("Cluster mode is not available for {s} apps", .{runtime});
     if (cluster and !js_runtime) {
         warn("Cluster mode is only available for Node.js/Bun scripts ({s} runs with interpreter '{s}'), falling back to fork mode", .{ exec_path, interp });
         cluster = false;
     }
+    // The shared socket reaches a container over a unix socket with
+    // SCM_RIGHTS, which Docker Desktop's VM does not pass on.
+    if (cluster and container and builtin.os.tag != .linux)
+        return invalid("Cluster mode for {s} apps needs Linux", .{runtime});
     cfg.exec_mode = if (cluster) "cluster_mode" else "fork_mode";
     if (try getBool(obj, "wait_ready")) |b| cfg.wait_ready = b;
     if (try getNum(a, obj, "listen_timeout", parseDuration)) |n| cfg.listen_timeout = n;
@@ -390,7 +398,11 @@ fn resolveContainer(a: Allocator, obj: ObjectMap, cfg: *app.AppConfig, runtime: 
         try opts.appendSlice(a, &.{ "-v", try a.print("{s}{s}", .{ full, v[colon..] }) });
     }
     if (try getString(a, obj, &.{"container_cwd"})) |w| try opts.appendSlice(a, &.{ "-w", w });
-    if (try getString(a, obj, &.{"port"})) |port| try opts.appendSlice(a, &.{ "-p", try a.print("{s}:{s}", .{ port, port }) });
+    // Cluster instances serve the daemon's socket on the host's port, so
+    // they need a port and publish none.
+    if (std.mem.eql(u8, cfg.exec_mode, "cluster_mode")) {
+        if (cfg.env.map.get("PORT") == null) return invalid("Cluster mode for {s} apps needs a port", .{runtime});
+    } else if (try getString(a, obj, &.{"port"})) |port| try opts.appendSlice(a, &.{ "-p", try a.print("{s}:{s}", .{ port, port }) });
     const user = try getString(a, obj, &.{ "uid", "user" });
     const group = try getString(a, obj, &.{"gid"});
     if (user) |u| {
@@ -636,8 +648,18 @@ test "resolve builds docker apps without the host's script or environment" {
     try std.testing.expectEqualStrings("api", plain.name);
     try std.testing.expectEqualStrings("", plain.pm_exec_path);
 
-    try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"runtime\":\"docker\",\"image\":\"x\",\"exec_mode\":\"cluster\"}"), ctx));
-    try std.testing.expectEqualStrings("Cluster mode is not available for docker apps", err_msg);
+    // A node command with instances runs in cluster mode on the daemon's
+    // socket: it needs a port and publishes none.
+    const web = try resolve(a, try parseObj(a, "{\"runtime\":\"docker\",\"image\":\"node:22\",\"script\":\"node server.js\",\"instances\":2,\"port\":8080}"), ctx);
+    try std.testing.expectEqualStrings("cluster_mode", web.exec_mode);
+    try std.testing.expectEqual(@as(u32, 2), web.instances);
+    try std.testing.expectEqual(@as(usize, 0), web.container_args.len);
+    try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"runtime\":\"docker\",\"image\":\"x\",\"script\":\"node\",\"exec_mode\":\"cluster\"}"), ctx));
+    try std.testing.expectEqualStrings("Cluster mode for docker apps needs a port", err_msg);
+    // Any other command falls back to fork mode, as a native non-Node script.
+    const sh = try resolve(a, try parseObj(a, "{\"runtime\":\"docker\",\"image\":\"x\",\"script\":\"sh\",\"exec_mode\":\"cluster\",\"port\":80}"), ctx);
+    try std.testing.expectEqualStrings("fork_mode", sh.exec_mode);
+    try std.testing.expectEqualStrings("80:80", sh.container_args[1]);
     try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"runtime\":\"docker\",\"script\":\"x\"}"), ctx));
     try std.testing.expectError(error.Invalid, resolve(a, try parseObj(a, "{\"runtime\":\"podman\",\"image\":\"x\"}"), ctx));
     try std.testing.expect(std.mem.startsWith(u8, err_msg, "podman is NOT AVAILABLE"));

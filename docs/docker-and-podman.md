@@ -25,7 +25,7 @@ or `rtz start node --runtime docker --image node:22-alpine -- server.js`.
 host). `script` and `args` are the container's command, run as is and never
 looked up on the host; without `script` the image's own command runs and the
 app is named after the image. `volumes` are `host:container[:mode]`, with host
-paths relative to `cwd`; `container_cwd` is `-w`; `port` also publishes
+paths relative to `cwd`; `container_cwd` is `-w`; in fork mode `port` also publishes
 `port:port`; `uid`/`gid` become `--user` (no root needed); `docker_args` are
 passed to `run` as they are.
 
@@ -47,5 +47,18 @@ none`:
 - Containers carry `rtz.home`, `rtz.name` and `rtz.pm_id` labels. When a daemon
   starts, it removes containers of its `RTZ_HOME` that an earlier daemon left
   running (for example after a crash), so `rtz resurrect` starts them afresh.
-- Not yet: cluster mode (refused), `shutdown_with_message` and `wait_ready`.
-  `watch` sees host files, so it only makes sense with `volumes`.
+- `watch` sees host files, so it only makes sense with `volumes`.
+
+Cluster mode works for containers whose command is `node` (Linux only): as
+for a native Node script, `instances` turns it on, and `rtz reload` replaces
+the instances one at a time without dropping connections. The app needs a
+`port`, which the daemon binds on the host and shares, so no instance
+publishes it. A container cannot inherit that socket, so the daemon mounts a
+directory at `/rtz` holding a unix socket and the preload, and runs `node -r
+/rtz/rtz-cluster.js`; the preload connects to the socket, receives the
+listening socket over it (`SCM_RIGHTS`) and serves the host's port on it,
+whatever the container's network. The same socket carries
+`shutdown_with_message` and `wait_ready` for node containers. Docker
+Desktop's VM does not pass descriptors, so macOS refuses cluster mode for
+containers; any command other than `node` falls back to fork mode. See
+[Cluster mode](cluster-mode.md).

@@ -6,6 +6,9 @@ is N fewer than the CPUs). Each gets its own pm_id, `NODE_APP_INSTANCE` (or
 set, its own `<name>-out-<id>.log` files. As in pm2, a Node or Bun script with
 `instances` runs in cluster mode; any other script falls back to N fork-mode
 instances. `rtz scale <name> N|+N|-N` sets, adds or removes instances.
+On Linux, so does a docker or podman app whose command is `node`; see
+[Docker and podman apps](docker-and-podman.md) for how its instances share
+the port.
 
 `rtz reload` restarts cluster instances one at a time: it starts the new
 process, waits until it listens (or calls `process.send('ready')` with

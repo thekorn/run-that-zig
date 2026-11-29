@@ -754,8 +754,43 @@ EOT
   wait_for "resurrect starts the container again" '.[] | select(.name=="box") | .pm2_env.status' online
   check "the new daemon removed the leftover container" "" docker ps -q --filter "id=$old"
   check "only the resurrected container runs" "1" containers
-  echo '{"name": "c", "runtime": "docker", "image": "alpine:3", "exec_mode": "cluster"}' > "$WORK/dock/cluster.json"
-  check "cluster mode is refused for docker apps" "1" sh -c "\"$RTZ\" start \"$WORK/dock/cluster.json\" 2>&1 | grep -c 'Cluster mode is not available for docker apps'"
+  echo '{"name": "c", "runtime": "docker", "image": "alpine:3", "script": "node", "exec_mode": "cluster"}' > "$WORK/dock/cluster.json"
+  check "cluster mode for docker apps needs a port" "1" sh -c "\"$RTZ\" start \"$WORK/dock/cluster.json\" 2>&1 | grep -c 'Cluster mode for docker apps needs a port'"
+  if docker image inspect node:22-alpine >/dev/null 2>&1; then
+    cat > "$WORK/dock/web.js" <<'EOT'
+const http = require('http');
+http.createServer((req, res) => res.end(`instance ${process.env.NODE_APP_INSTANCE}\n`)).listen(process.env.PORT, () => console.log('up'));
+process.on('message', (m) => { console.log('message', m); if (m === 'shutdown') process.exit(0); });
+EOT
+    cat > "$WORK/dock/web.json" <<'EOT'
+{"apps": [
+  {"name": "web", "runtime": "docker", "image": "node:22-alpine", "script": "node", "args": ["web.js"],
+   "instances": 2, "port": 18765, "volumes": [".:/app:ro"], "container_cwd": "/app", "uid": "1000"},
+  {"name": "polite", "runtime": "docker", "image": "node:22-alpine", "script": "node web.js",
+   "shutdown_with_message": true, "volumes": [".:/app:ro"], "container_cwd": "/app", "env": {"PORT": "18766"}}
+]}
+EOT
+    (cd "$WORK/dock" && rtz start web.json >/dev/null)
+    wait_for "node containers with instances run in cluster mode" '[.[] | select(.name=="web") | "\(.pm2_env.exec_mode) \(.pm2_env.status)"] | unique | join(",")' "cluster_mode online"
+    for _ in $(seq 50); do curl -s -m 1 localhost:18765 >/dev/null && break; sleep 0.1; done
+    check "both instances serve the daemon's socket on one host port" "instance" sh -c "curl -s -m 2 localhost:18765 | cut -d' ' -f1"
+    check "no instance publishes the port itself" "" docker ps --filter "label=rtz.home=$RTZ_HOME" --filter "label=rtz.name=web" --format '{{.Ports}}' | sort -u
+    (for _ in $(seq 100); do curl -s -m 2 -o /dev/null -w "%{http_code}\n" localhost:18765; sleep 0.02; done | sort | uniq -c | awk '{print $2"x"$1}' > "$WORK/dock/during.txt") &
+    rtz reload web >/dev/null
+    wait
+    check "a rolling reload of docker instances drops no requests" "200x100" cat "$WORK/dock/during.txt"
+    check "the reload replaced both containers" "1,1" field '[.[] | select(.name=="web") | .pm2_env.restart_time] | map(tostring) | join(",")'
+    check "only the new containers run" "2" sh -c "docker ps -q --filter label=rtz.home=$RTZ_HOME --filter label=rtz.name=web | wc -l"
+    wait_for "a docker app with shutdown_with_message runs" '.[] | select(.name=="polite") | .pm2_env.status' online
+    wait_log "$RTZ_HOME/logs/polite-out.log" "up"
+    rtz stop polite >/dev/null
+    check "stop sends it shutdown over its socket" "message shutdown" tail -1 "$RTZ_HOME/logs/polite-out.log"
+    check "it exits on its own, before kill_timeout" "stopped 0" field '.[] | select(.name=="polite") | "\(.pm2_env.status) \(.pm2_env.exit_code)"'
+    rtz delete web polite >/dev/null
+    check "deleting the apps closes their sockets" "0" sh -c "ls \"$RTZ_HOME/ipc\" | wc -l"
+  else
+    echo "skip - docker cluster mode (no node:22-alpine)"
+  fi
   rtz kill >/dev/null
   check "kill leaves no containers" "0" containers
   export RTZ_HOME=$MAIN_HOME
