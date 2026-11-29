@@ -6,3 +6,4 @@ devenv.local.nix
 devenv.local.yaml
 .amp/portals/*
 coverage.html
+.DS_Store
