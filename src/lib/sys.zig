@@ -386,3 +386,95 @@ pub fn cpuCount() u32 {
 pub fn dupeZ(a: std.mem.Allocator, s: []const u8) ![:0]u8 {
     return a.dupeSentinel(u8, s, 0);
 }
+
+test "files: missing, too big, atomic writes and mkdirP over a file" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmpl = "/tmp/rtz-sys-XXXXXX".*;
+    const dir = std.mem.span(mkdtemp(&tmpl) orelse return error.SkipZigTest);
+    defer _ = captureOutput(a, &.{ "/bin/rm", "-rf", dir }) catch {};
+    const f = try a.print("{s}/f", .{dir});
+    try std.testing.expectError(error.FileNotFound, readFileAlloc(std.testing.allocator, f, 10));
+    try writeFileAtomic(a, f, "0123456789");
+    try std.testing.expect(!exists(try a.printSentinel("{s}.tmp", .{f}, 0)));
+    try std.testing.expectError(error.FileTooBig, readFileAlloc(std.testing.allocator, f, 9));
+    const got = try readFileAlloc(std.testing.allocator, f, 10);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("0123456789", got);
+    // A rewrite replaces the content instead of appending to it.
+    try writeFileAtomic(a, f, "x");
+    try std.testing.expectEqualStrings("x", try readFileAlloc(a, f, 10));
+    try std.testing.expectError(error.SysCall, writeFileAtomic(a, try a.print("{s}/no/dir/f", .{dir}), "x"));
+    try std.testing.expectError(error.SysCall, mkdirP(a, try a.print("{s}/f/sub", .{dir})));
+    // mkdirP is idempotent and accepts a trailing slash.
+    try mkdirP(a, try a.print("{s}/d/e/", .{dir}));
+    try mkdirP(a, try a.print("{s}/d/e", .{dir}));
+    try std.testing.expect(exists(try a.printSentinel("{s}/d/e", .{dir}, 0)));
+}
+
+test "which finds executables on PATH, not directories or plain files" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmpl = "/tmp/rtz-sys-XXXXXX".*;
+    const dir = std.mem.span(mkdtemp(&tmpl) orelse return error.SkipZigTest);
+    defer _ = captureOutput(a, &.{ "/bin/rm", "-rf", dir }) catch {};
+    // bin1/tool is a directory, bin2/tool a plain file, bin3/tool executable.
+    for ([_][]const u8{ "bin1/tool", "bin2", "bin3" }) |d| try mkdirP(a, try a.print("{s}/{s}", .{ dir, d }));
+    try writeFileAtomic(a, try a.print("{s}/bin2/tool", .{dir}), "");
+    const exe = try a.printSentinel("{s}/bin3/tool", .{dir}, 0);
+    if (c.symlink("/bin/sh", exe) != 0) return error.SkipZigTest;
+    const path = try a.print("::{s}/bin1:{s}/bin2::{s}/bin3", .{ dir, dir, dir });
+    try std.testing.expectEqualStrings(exe, (try which(a, "tool", path)).?);
+    try std.testing.expect(try which(a, "tool", try a.print("{s}/bin1:{s}/bin2", .{ dir, dir })) == null);
+    // A name with a slash is checked as given, never searched.
+    try std.testing.expectEqualStrings(exe, (try which(a, exe, "/nonexistent")).?);
+    try std.testing.expect(try which(a, try a.print("{s}/bin1/tool", .{dir}), null) == null);
+    try std.testing.expect(try which(a, "", path) == null);
+    // Without PATH the default /usr/local/bin:/usr/bin:/bin is searched.
+    try std.testing.expectEqualStrings("/bin/sh", (try which(a, "sh", "/bin")).?);
+    try std.testing.expect(try which(a, "sh", null) != null);
+}
+
+test "child processes: output, exit codes and signals" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("a b\n", try captureOutput(a, &.{ "/bin/sh", "-c", "echo a b; echo err >&2" }));
+    try std.testing.expectError(error.CommandFailed, captureOutput(a, &.{ "/bin/sh", "-c", "echo partial; exit 3" }));
+    // An exec failure exits 127 in the child.
+    try std.testing.expectError(error.CommandFailed, captureOutput(a, &.{"/nonexistent/binary"}));
+    try std.testing.expectEqual(@as(u8, 127), try runArgv(a, &.{"/nonexistent/binary"}));
+    try std.testing.expectEqual(@as(u8, 7), try runShell(a, "exit 7"));
+    try std.testing.expectEqual(@as(u8, 0), try runShell(a, ":"));
+    try std.testing.expectEqual(@as(u8, 128), try runShell(a, "kill -9 $$"));
+}
+
+test "pipes are close-on-exec, and non-blocking when asked" {
+    var p: [2]fd_t = undefined;
+    try pipe(&p, true);
+    defer for (p) |fd| close(fd);
+    var b: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, -1), c.read(p[0], &b, 1));
+    try std.testing.expectEqual(c.E.AGAIN, errno());
+    for (p) |fd| try std.testing.expectEqual(@as(c_int, c.FD_CLOEXEC), c.fcntl(fd, c.F.GETFD));
+    writeAll(p[1], "z");
+    try std.testing.expectEqual(@as(isize, 1), c.read(p[0], &b, 1));
+    try std.testing.expectEqual('z', b[0]);
+}
+
+test "signal names reject out of range numbers; tags follow color" {
+    try std.testing.expect(signalFromName("0") == null);
+    try std.testing.expect(signalFromName("SIG65") == null);
+    try std.testing.expectEqual(c.SIG.HUP, signalFromName("sighup").?);
+    try std.testing.expectEqualStrings("SIG?", signalName(0));
+    const was = color;
+    defer color = was;
+    color = false;
+    try std.testing.expectEqualStrings("[RTZ][WARN] ", tag(.warn));
+    color = true;
+    try std.testing.expectEqualStrings("\x1b[31m[RTZ][ERROR] \x1b[39m", tag(.err));
+}
+
+extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;

@@ -139,3 +139,50 @@ test "dayjs tokens" {
     const pm: Parts = .{ .year = 2026, .month = 12, .day = 31, .hour = 13, .minute = 0, .second = 0, .ms = 0, .gmtoff = 3600 };
     try expectFormat("hh:mm a Z", pm, "01:00 pm +01:00");
 }
+
+test "brackets, unknown letters and midnight as dayjs formats them" {
+    // Expected strings from dayjs 1.11 for 2026-03-07 00:05:09.042.
+    const p: Parts = .{ .year = 2026, .month = 3, .day = 7, .hour = 0, .minute = 5, .second = 9, .ms = 42, .gmtoff = 0 };
+    try expectFormat("[]x", p, "[]x");
+    try expectFormat("[open YYYY", p, "[open 2026");
+    try expectFormat("a]b", p, "am]b");
+    try expectFormat("Q YYYY", p, "Q 2026");
+    try expectFormat("[[x]]", p, "[x]");
+    try expectFormat("SSS[ms]", p, "042ms");
+    try expectFormat("hh h A a", p, "12 12 AM am");
+    var noon = p;
+    noon.hour = 12;
+    try expectFormat("hh h A a Z", noon, "12 12 PM pm +00:00");
+}
+
+test "isoUtc matches Date.toISOString, also before 1970" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("1999-12-31T23:59:59.007Z", isoUtc(&buf, 946684799007));
+    try std.testing.expectEqualStrings("1969-12-31T23:59:59.999Z", isoUtc(&buf, -1));
+    try std.testing.expectEqualStrings("", isoUtc(buf[0..10], 0));
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "localParts and stamp follow TZ" {
+    const old = std.c.getenv("TZ");
+    var saved: [128]u8 = undefined;
+    const old_z: ?[:0]const u8 = if (old) |o| try std.mem.printSentinel(&saved, "{s}", .{std.mem.span(o)}, 0) else null;
+    defer {
+        if (old_z) |o| _ = setenv("TZ", o.ptr, 1) else _ = unsetenv("TZ");
+        initTimezone();
+    }
+    // 1999-12-31T23:59:59.007Z is already 2000 in Kolkata, UTC+05:30.
+    _ = setenv("TZ", "Asia/Kolkata", 1);
+    initTimezone();
+    const p = localParts(946684799007);
+    try std.testing.expectEqual(@as(i32, 2000), p.year);
+    try std.testing.expectEqual(@as(u8, 1), p.month);
+    try std.testing.expectEqual(@as(u8, 5), p.hour);
+    try std.testing.expectEqual(@as(u8, 29), p.minute);
+    try std.testing.expectEqual(@as(u16, 7), p.ms);
+    try std.testing.expectEqual(@as(i32, 19800), p.gmtoff);
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("2000-01-01T05:29:59", stamp(&buf, 946684799007));
+}
