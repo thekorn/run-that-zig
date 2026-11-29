@@ -137,7 +137,8 @@ fn putEnv(a: Allocator, env: *std.json.ArrayHashMap([]const u8), v: Value, what:
 /// pm2's resolveHome plus path.resolve(cwd, p).
 fn resolvePath(a: Allocator, cwd: []const u8, p: []const u8, env: *const std.process.Environ.Map) Error![]const u8 {
     if (std.mem.startsWith(u8, p, "~/") or std.mem.eql(u8, p, "~")) {
-        return std.Io.Dir.path.resolveAlloc(a, &.{ env.get("HOME") orelse "/", p[1..] }) catch error.OutOfMemory;
+        // As pm2's path.join: "~/app" is HOME/app, not "/app" on its own.
+        return std.Io.Dir.path.resolveAlloc(a, &.{ env.get("HOME") orelse "/", std.mem.trimStart(u8, p[1..], "/") }) catch error.OutOfMemory;
     }
     return std.Io.Dir.path.resolveAlloc(a, &.{ cwd, p }) catch error.OutOfMemory;
 }
