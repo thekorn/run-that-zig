@@ -70,12 +70,13 @@ const tokens = [_][]const u8{ "YYYY", "SSS", "MM", "DD", "HH", "hh", "mm", "ss",
 pub fn format(w: *std.Io.Writer, pattern: []const u8, p: Parts) std.Io.Writer.Error!void {
     var i: usize = 0;
     outer: while (i < pattern.len) {
+        // As dayjs's /\[([^\]]+)]/: "[]" holds nothing, so it is not an escape.
         if (pattern[i] == '[') {
-            if (std.mem.findScalarPos(u8, pattern, i + 1, ']')) |end| {
+            if (std.mem.findScalarPos(u8, pattern, i + 1, ']')) |end| if (end > i + 1) {
                 try w.writeAll(pattern[i + 1 .. end]);
                 i = end + 1;
                 continue;
-            }
+            };
         }
         for (tokens) |t| {
             if (std.mem.startsWith(u8, pattern[i..], t)) {
