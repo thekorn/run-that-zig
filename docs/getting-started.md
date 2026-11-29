@@ -61,9 +61,11 @@ open zig-out/RTZ.app
 ## Next
 
 `rtz help` lists the commands and start options. The
-[README](../README.md) covers the rest: every supported command, ecosystem
-file keys, cluster mode, watch mode, log rotation, startup scripts and the
-Mac app.
+[README](../README.md#documentation) links the rest:
+[every supported command](usage.md), [ecosystem file keys](configuration.md),
+[cluster mode](cluster-mode.md), [watch mode](watch-mode.md),
+[log rotation](logs.md#log-rotation), [startup scripts](startup-scripts.md)
+and the [Mac app](mac-app.md).
 
 ## Slides
 
