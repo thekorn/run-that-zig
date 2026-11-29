@@ -735,6 +735,7 @@ const usage =
     \\  kill                               stop all processes and the daemon
     \\  install|uninstall pm2-logrotate    turn the built-in log rotation on or off
     \\  set <module:key> <value>           change a module setting
+    \\  multiset "<key> <value> ..."       set several module settings at once
     \\  unset <key>                        remove a setting ("all" for every one)
     \\  get [key]|conf|config <key> [value]
     \\                                     show or change module settings
@@ -1004,7 +1005,7 @@ fn runCommand(a: Allocator, argv: []const []const u8, env: *const std.process.En
         msg("[v] RTZ Daemon Stopped", .{});
         return;
     }
-    for ([_][]const u8{ "set", "unset", "get", "conf", "config", "install", "module:install", "uninstall", "module:uninstall" }) |name| {
+    for ([_][]const u8{ "set", "multiset", "unset", "get", "conf", "config", "install", "module:install", "uninstall", "module:uninstall" }) |name| {
         if (eq(u8, cmd, name)) return cmdModuleConf(x, cmd);
     }
     return printErr("unknown command '{s}'. Run `rtz help`.", .{cmd});
@@ -1124,6 +1125,24 @@ fn cmdModuleConf(x: Ctx, cmd: []const u8) !void {
         return;
     }
 
+    if (eq(u8, cmd, "multiset")) {
+        // pm2's multiset "key1 val1 key2 val2": set for each pair, then the
+        // first key's module is shown.
+        if (pos.len == 0) return printErr("missing required argument 'value'", .{});
+        const words = try splitSerial(a, pos[0]);
+        if (words.len == 0 or words.len % 2 != 0) return printErr("multiset needs key value pairs, as in \"key1 val1 key2 val2\"", .{});
+        var i: usize = 0;
+        while (i < words.len) : (i += 2) {
+            _ = modconf.splitKey(a, words[i]) catch return printErr("invalid key {s}", .{words[i]});
+            try modconf.set(a, &root, words[i], .{ .string = words[i + 1] });
+        }
+        try sys.mkdirP(a, x.home.root);
+        try modconf.save(a, x.home.module_conf, root);
+        notifyDaemon(x);
+        const first = try modconf.splitKey(a, words[0]);
+        return modconf.display(a, w, root, if (first.len > 1) first[0] else null);
+    }
+
     const is_set = eq(u8, cmd, "set") or (eq(u8, cmd, "config") and pos.len >= 2);
     if (is_set or eq(u8, cmd, "unset")) {
         if (pos.len == 0) return printErr("missing required argument 'key'", .{});
@@ -1152,6 +1171,39 @@ fn cmdModuleConf(x: Ctx, cmd: []const u8) !void {
         return w.writeAll("Modules configuration. Copy/Paste line to edit values.\n");
     }
     msg("Value for module {s} key {s}: {s}", .{ parts[0], parts[1], try modconf.valueText(a, value) });
+}
+
+/// Splits multiset's argument as pm2's `(?:[^ "]+|"[^"]*")+` does: on
+/// spaces, except inside double quotes, which are then removed (pm2 keeps
+/// them in the stored value).
+fn splitSerial(a: Allocator, s: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var cur: std.ArrayList(u8) = .empty;
+    var quoted = false;
+    var in_word = false;
+    for (s) |ch| {
+        if (ch == '"') {
+            quoted = !quoted;
+            in_word = true;
+        } else if (ch == ' ' and !quoted) {
+            if (in_word) try out.append(a, try cur.toOwnedSlice(a));
+            in_word = false;
+        } else {
+            try cur.append(a, ch);
+            in_word = true;
+        }
+    }
+    if (in_word) try out.append(a, try cur.toOwnedSlice(a));
+    return out.toOwnedSlice(a);
+}
+
+test "multiset splits pairs like pm2" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const got = try splitSerial(arena.allocator(), "pm2-logrotate:retain 5  app:msg \"a b\" x:\"\"");
+    const want = [_][]const u8{ "pm2-logrotate:retain", "5", "app:msg", "a b", "x:" };
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |wv, g| try std.testing.expectEqualStrings(wv, g);
 }
 
 /// Makes a running daemon reread module_conf.json; one that is not running

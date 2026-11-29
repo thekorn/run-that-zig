@@ -419,9 +419,11 @@ EOF
 chmod +x counter.sh
 check "install writes the module defaults" "10M 30 false" sh -c "\"$RTZ\" install pm2-logrotate >/dev/null && jq -r '.\"pm2-logrotate\" | \"\(.max_size) \(.retain) \(.compress)\"' \"$RTZ_HOME/module_conf.json\""
 check "get reads one setting" "[RTZ] Value for module pm2-logrotate key retain: 30" rtz get pm2-logrotate:retain
-rtz set pm2-logrotate:max_size 2K >/dev/null
-rtz set pm2-logrotate:workerInterval 1 >/dev/null
-rtz set pm2-logrotate:retain all >/dev/null
+check "multiset sets every pair and shows the module" "1" sh -c "\"$RTZ\" multiset 'pm2-logrotate:max_size 2K pm2-logrotate:workerInterval 1 pm2-logrotate:retain all' | grep -c '^Module: pm2-logrotate'"
+check "multiset stores the values" "2K 1 all" sh -c "jq -r '.\"pm2-logrotate\" | \"\\(.max_size) \\(.workerInterval) \\(.retain)\"' \"$RTZ_HOME/module_conf.json\""
+check "multiset keeps quoted values together" "a b" sh -c "\"$RTZ\" multiset 'myapp:greeting \"a b\"' >/dev/null; jq -r '.myapp.greeting' \"$RTZ_HOME/module_conf.json\""
+check "multiset needs pairs" "1" sh -c "\"$RTZ\" multiset 'myapp:x' 2>&1 | grep -c 'needs key value pairs'"
+rtz unset myapp >/dev/null
 rtz start counter.sh --name counter >/dev/null
 rtz start counter.sh -i 2 --name pair >/dev/null
 sleep 3.5

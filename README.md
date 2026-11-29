@@ -80,7 +80,7 @@ Supported commands: `start`, `stop`, `restart`, `reload`, `delete`, `list`
 `scale`, `startup`, `unstartup`, `ping`, `kill`, `startOrRestart`,
 `startOrReload`, `startOrGracefulReload`, `cleardump`, `id`, `env`, `update`,
 `send`, `attach`, `ecosystem` (`init`), `serve` (`expose`), and the module commands
-`install`, `uninstall`, `set`, `unset`, `get`, `conf`, `config`. Run `rtz help` for the start options.
+`install`, `uninstall`, `set`, `multiset`, `unset`, `get`, `conf`, `config`. Run `rtz help` for the start options.
 
 Targets work as in pm2: an id, a name, a namespace, `all`, or a config file.
 Ecosystem files can be JSON, YAML (`.yml`/`.yaml`) or `.config.js` (evaluated
