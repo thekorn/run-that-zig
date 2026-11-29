@@ -28,6 +28,9 @@ pub const AppConfig = struct {
     restart_delay: u64 = 0,
     exp_backoff_restart_delay: u64 = 0,
     kill_timeout: u64 = 1600,
+    /// Milliseconds between checks that a stopped app's process group is
+    /// gone (pm2's kill_retry_time).
+    kill_retry_time: u64 = 100,
     kill_signal: []const u8 = "SIGINT",
     stop_exit_codes: []const i64 = &.{},
     /// Bytes of RSS above which the worker restarts the process; 0 disables.

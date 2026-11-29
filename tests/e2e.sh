@@ -630,6 +630,45 @@ if [[ $(uname) == Linux ]]; then
   check "slist --tree prints a tree" "└─ historic: true" sh -c "\"$RTZ\" slist --tree | grep -m1 -oE '└─ historic: true'"
 fi
 
+# --- small pm2 gaps ----------------------------------------------------------
+check "examples prints pm2's usage examples" "  \$ rtz start app.js --name app" sh -c "\"$RTZ\" examples | grep -F -m1 'rtz start app.js'"
+echo '{"apps":[{"name":"pipe-a","script":"/bin/sleep","args":"100"},{"name":"pipe-b","script":"/bin/sleep","args":"100","name_prefix":"grp"}]}' > pipe.json
+rtz start - < pipe.json >/dev/null
+check "start - reads the apps from stdin" "online online" sh -c "echo \$(\"$RTZ\" jlist | jq -r '.[] | select(.name==\"pipe-a\" or .name==\"grp:pipe-b\") | .pm2_env.status')"
+check "name_prefix prefixes the name" "1" sh -c "\"$RTZ\" jlist | jq '[.[] | select(.name==\"grp:pipe-b\")] | length'"
+before=$(field '.[] | select(.name=="pipe-a") | .pm2_env.restart_time')
+echo '{"name":"pipe-a","script":"/bin/sleep","args":"100"}' | rtz restart - >/dev/null
+check "restart - restarts a single app object" "$((before + 1))" field '.[] | select(.name=="pipe-a") | .pm2_env.restart_time'
+echo '{"name":"pipe-ghost","script":"/bin/sleep","args":"100"}' | rtz restart - >/dev/null
+check "restart - skips apps that are not running" "0" field '[.[] | select(.name=="pipe-ghost")] | length'
+echo '[{"name":"pipe-a","script":"/bin/sleep"}]' | rtz stop - >/dev/null
+check "stop - stops the listed apps" "stopped" field '.[] | select(.name=="pipe-a") | .pm2_env.status'
+rtz logs '/^grp:/' --nostream --lines 1 > rx.txt 2>&1
+check "logs /regex/ picks apps by name" "1 0" sh -c "echo \$(grep -c 'grp-pipe-b-out.log last' rx.txt) \$(grep -c 'pipe-a' rx.txt)"
+check "a bad /regex/ is a plain target" "[RTZ][ERROR] Process or Namespace /(/ not found" sh -c "\"$RTZ\" logs '/(/' --nostream --lines 1 2>&1 | tail -1"
+echo '{"name":"pipe-a","script":"/bin/sleep"}' | rtz delete - >/dev/null; rtz delete grp:pipe-b >/dev/null
+rm -f pipe.json rx.txt
+cat > stubborn-child.sh <<'EOF'
+#!/bin/sh
+sh -c 'trap "" INT TERM; exec sleep 4343' &
+echo started
+wait
+EOF
+chmod +x stubborn-child.sh
+rtz start stubborn-child.sh --name tree2 -k 800 -o tree2.log >/dev/null
+wait_log tree2.log started
+t0=$(date +%s%N); rtz stop tree2 >/dev/null; ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+check "stop waits for the process group, then SIGKILLs it" "yes 0" sh -c "[ $ms -ge 800 ] && echo yes \$(pgrep -x sleep -a | grep -c 4343) || echo '$ms ms'"
+check "the wait polls every kill_retry_time" "yes" sh -c "[ \$(grep -c 'failed to kill - retrying in 100ms' \"$RTZ_HOME/rtz.log\") -ge 5 ] && echo yes"
+rtz delete tree2 >/dev/null
+echo '{"name":"tree3","script":"./stubborn-child.sh","kill_retry_time":300,"kill_timeout":700,"out_file":"tree3.log"}' > tree3.json
+rtz start tree3.json >/dev/null
+wait_log tree3.log started
+rtz stop tree3 >/dev/null
+check "kill_retry_time sets the poll interval" "yes" sh -c "grep -q 'retrying in 300ms' \"$RTZ_HOME/rtz.log\" && echo yes"
+rtz delete tree3 >/dev/null
+rm -f tree2.log tree3.log tree3.json stubborn-child.sh
+
 # --- daemon survives SIGTERM gracefully ------------------------------------
 dpid=$(cat "$RTZ_HOME/rtz.pid")
 apppid=$(field '.[] | select(.name=="eco-b") | .pid')

@@ -16,5 +16,6 @@ test {
     _ = @import("monit.zig");
     _ = @import("serve.zig");
     _ = @import("sysmetrics.zig");
+    _ = @import("regex.zig");
     _ = cli;
 }

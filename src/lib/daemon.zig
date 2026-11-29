@@ -28,6 +28,8 @@ pub const version = "0.1.0";
 
 /// pm2 resets the exponential backoff once an app has stayed up this long.
 const exp_backoff_reset_ms = 30_000;
+/// Signal 0: kill() only checks that the target exists.
+const sig_probe: c.SIG = @fromBackingInt(0);
 const sample_interval_ms = 1000;
 /// A subscriber that falls this far behind is disconnected.
 const max_conn_backlog = 4 * 1024 * 1024;
@@ -48,6 +50,14 @@ const Proc = struct {
     /// Monotonic deadlines.
     restart_at: ?i64 = null,
     kill_deadline: ?i64 = null,
+    /// After the main process of a stopping app exited while others in its
+    /// process group live on: that group, which a stop waits for as pm2's
+    /// processIsDead waits for the process tree, and how the main one exited.
+    group_pid: c.pid_t = 0,
+    group_exit: struct { code: ?u8 = null, signal: ?u32 = null } = .{},
+    group_check_at: ?i64 = null,
+    group_killed: bool = false,
+    group_give_up: bool = false,
     after_stop: enum { none, restart, delete } = .none,
     out_path: [:0]const u8 = "",
     err_path: [:0]const u8 = "",
@@ -285,6 +295,7 @@ pub const Daemon = struct {
         for (d.procs.items) |p| {
             if (p.restart_at) |t| next = @min(next, t);
             if (p.kill_deadline) |t| next = @min(next, t);
+            if (p.group_check_at) |t| next = @min(next, t);
             if (p.watch_restart_at) |t| next = @min(next, t);
             if (p.reload_deadline) |t| next = @min(next, t);
             if (p.next_cron) |t| next = @min(next, now + t * 1000 - sys.realtimeMs());
@@ -345,6 +356,14 @@ pub const Daemon = struct {
                 continue;
             }
             const p = d.byPid(pid) orelse continue;
+            if (p.status == .stopping and p.cfg.treekill and c.kill(-pid, sig_probe) == 0) {
+                dlog("pid={d} msg=failed to kill - retrying in {d}ms", .{ pid, p.cfg.kill_retry_time });
+                p.group_pid = pid;
+                p.group_exit = if (c.W.IFEXITED(s)) .{ .code = c.W.EXITSTATUS(s) } else .{ .signal = @backingInt(c.W.TERMSIG(s)) };
+                p.pid = 0;
+                p.group_check_at = sys.monotonicMs() + @as(i64, @intCast(p.cfg.kill_retry_time));
+                continue;
+            }
             if (c.W.IFEXITED(s)) {
                 d.handleExit(p, c.W.EXITSTATUS(s), null);
             } else if (c.W.IFSIGNALED(s)) {
@@ -479,9 +498,37 @@ pub const Daemon = struct {
             }
             if (p.kill_deadline) |t| if (now >= t) {
                 p.kill_deadline = null;
-                if (p.pid > 0) {
+                if (p.group_pid > 0) {
+                    if (p.group_killed) {
+                        dlog("Process with pid {d} could not be killed", .{p.group_pid});
+                        p.group_give_up = true;
+                        p.group_check_at = now;
+                    } else {
+                        dlog("Process group {d} still alive after {d}ms, sending it SIGKILL now...", .{ p.group_pid, p.cfg.kill_timeout });
+                        _ = c.kill(-p.group_pid, .KILL);
+                        p.group_killed = true;
+                        p.kill_deadline = now + @as(i64, @intCast(p.cfg.kill_timeout));
+                    }
+                } else if (p.pid > 0) {
                     dlog("Process with pid {d} still alive after {d}ms, sending it SIGKILL now...", .{ p.pid, p.cfg.kill_timeout });
                     signalApp(p, p.pid, .KILL);
+                }
+            };
+            // Last: finishing a stop can delete the app.
+            if (p.group_check_at) |t| if (now >= t) {
+                if (p.group_give_up or c.kill(-p.group_pid, sig_probe) != 0) {
+                    if (!p.group_give_up) dlog("pid={d} msg=process tree killed", .{p.group_pid});
+                    const ex = p.group_exit;
+                    p.group_pid = 0;
+                    p.group_check_at = null;
+                    p.group_killed = false;
+                    p.group_give_up = false;
+                    const before = d.procs.items.len;
+                    d.handleExit(p, ex.code, ex.signal);
+                    if (d.procs.items.len < before) i -%= 1;
+                } else {
+                    dlog("pid={d} msg=failed to kill - retrying in {d}ms", .{ p.group_pid, p.cfg.kill_retry_time });
+                    p.group_check_at = now + @as(i64, @intCast(p.cfg.kill_retry_time));
                 }
             };
         }
@@ -841,6 +888,8 @@ pub const Daemon = struct {
     /// Asks a process to stop: kill_signal to its process group now, SIGKILL
     /// after kill_timeout. Exits are handled in handleExit.
     fn stopProc(d: *Daemon, p: *Proc) void {
+        // Already stopping: its process group is on its way out.
+        if (p.group_pid > 0) return;
         p.restart_at = null;
         // A stop during a reload ends it: the old process goes at once.
         if (p.old_pid > 0) {

@@ -41,15 +41,16 @@ const interpreters = [_]struct { []const u8, []const u8 }{
 };
 
 /// Reads the entries of an ecosystem file's parsed JSON: `{apps: [...]}`, a
-/// bare array, or a single app object.
-pub fn appsOf(root: Value) Error![]const Value {
-    return switch (root) {
+/// bare array, or a single app object. A single object is returned as a
+/// slice of `root` itself, so it must outlive the result.
+pub fn appsOf(root: *const Value) Error![]const Value {
+    return switch (root.*) {
         .array => |arr| arr.items,
         .object => |obj| if (obj.get("apps")) |apps| switch (apps) {
             .array => |arr| arr.items,
             .object => @as([*]const Value, @ptrCast(obj.getPtr("apps").?))[0..1],
             else => invalid("\"apps\" must be an array", .{}),
-        } else @as([*]const Value, @ptrCast(&root))[0..1],
+        } else root[0..1],
         else => invalid("config must be an object or an array", .{}),
     };
 }
@@ -199,6 +200,10 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     if (ctx.env_name) |en| if (try getBool(obj, "append_env_to_name") orelse false) {
         name = try a.print("{s}-{s}", .{ name.?, en });
     };
+    // pm2's name_prefix: "<prefix>:<name>", unless the name has it already.
+    if (try getString(a, obj, &.{"name_prefix"})) |prefix| if (prefix.len > 0 and std.mem.find(u8, name.?, prefix) == null) {
+        name = try a.print("{s}:{s}", .{ prefix, name.? });
+    };
 
     var cfg: app.AppConfig = .{
         .name = name.?,
@@ -271,6 +276,7 @@ pub fn resolve(a: Allocator, obj: ObjectMap, ctx: Context) Error!app.AppConfig {
     if (try getNum(a, obj, "restart_delay", parseDuration)) |n| cfg.restart_delay = n;
     if (try getNum(a, obj, "exp_backoff_restart_delay", parseDuration)) |n| cfg.exp_backoff_restart_delay = n;
     if (try getNum(a, obj, "kill_timeout", parseDuration)) |n| cfg.kill_timeout = n;
+    if (try getNum(a, obj, "kill_retry_time", parseDuration)) |n| cfg.kill_retry_time = @max(n, 1);
     if (try getNum(a, obj, "max_memory_restart", parseSize)) |n| cfg.max_memory_restart = n;
     // pm2's determineCron: "0" disables, anything else must parse.
     if (try getString(a, obj, &.{ "cron_restart", "cron" })) |s| {
@@ -537,10 +543,10 @@ test "appsOf accepts the three ecosystem shapes" {
     const a = arena.allocator();
     for ([_][]const u8{ "{\"apps\":[{\"script\":\"a\"},{\"script\":\"b\"}]}", "[{\"script\":\"a\"},{\"script\":\"b\"}]" }) |text| {
         const root = try std.json.parseFromSliceLeaky(Value, a, text, .{});
-        try std.testing.expectEqual(@as(usize, 2), (try appsOf(root)).len);
+        try std.testing.expectEqual(@as(usize, 2), (try appsOf(&root)).len);
     }
     const one = try std.json.parseFromSliceLeaky(Value, a, "{\"script\":\"a\"}", .{});
-    try std.testing.expectEqualStrings("a", (try appsOf(one))[0].object.get("script").?.string);
+    try std.testing.expectEqualStrings("a", (try appsOf(&one))[0].object.get("script").?.string);
     try std.testing.expect(isConfigFile("ecosystem.config.js"));
     try std.testing.expect(!isConfigFile("server.js"));
 }

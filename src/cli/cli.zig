@@ -15,6 +15,7 @@ const logrotate = lib.logrotate;
 const startup = lib.startup;
 const serve = @import("serve.zig");
 const sysmetrics = @import("sysmetrics.zig");
+const regex = @import("regex.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -730,6 +731,7 @@ const usage =
     \\  env <id>                           print a process's environment
     \\  serve|expose [path] [port]          serve a directory over http (--port, --spa, --ftp,
     \\                                     --basic-auth-username, --basic-auth-password)
+    \\  examples                           show usage examples
     \\  report                             print a report to paste in an issue
     \\  slist|sysinfos [-t|--tree]         print the host's metrics
     \\  ecosystem|init [simple]            write a sample ecosystem.config.js here
@@ -942,6 +944,26 @@ fn runCommand(a: Allocator, argv: []const []const u8, env: *const std.process.En
     }
     if (eq(u8, cmd, "serve") or eq(u8, cmd, "expose")) return cmdServe(x);
     if (eq(u8, cmd, "report")) return cmdReport(x, argv);
+    if (eq(u8, cmd, "examples")) {
+        // pm2's displayExamples.
+        msg("{s}", .{try Style.gray.paint(a, sys.color, "rtz usage examples:\n")});
+        const examples = [_]struct { []const u8, []const []const u8 }{
+            .{ "Start and add a process to the rtz process list:", &.{"rtz start app.js --name app"} },
+            .{ "Show the process list:", &.{"rtz ls"} },
+            .{ "Stop and delete a process from the rtz process list:", &.{"rtz delete app"} },
+            .{ "Stop, start and restart a process from the process list:", &.{ "rtz stop app", "rtz start app", "rtz restart app" } },
+            .{ "Clusterize an app to all CPU cores available:", &.{"rtz start -i max"} },
+            .{ "Update rtz:", &.{"rtz update   # after installing the new rtz binary"} },
+        };
+        const w = out.w();
+        for (examples) |ex| {
+            try w.print("- {s}\n\n", .{ex[0]});
+            for (ex[1]) |cmd_line| try w.print("{s}\n", .{try Style.cyan.paint(a, sys.color, try a.print("  $ {s}", .{cmd_line}))});
+            try w.writeByte('\n');
+        }
+        try w.writeAll("Check the full documentation on https://github.com/thekorn/run-that-zig\n\n");
+        return;
+    }
     if (eq(u8, cmd, "slist") or eq(u8, cmd, "sysinfos")) {
         const metrics = try sysmetrics.collect(a, env);
         if (x.p.has("@tree")) {
@@ -1387,7 +1409,7 @@ fn cmdStart(x: Ctx) !void {
     }
     var cl = try x.client();
     for (pos) |target| {
-        if (config.isConfigFile(target)) {
+        if (config.isConfigFile(target) or std.mem.eql(u8, target, "-")) {
             try startConfig(x, target, "start");
             continue;
         }
@@ -1590,12 +1612,17 @@ fn existsTarget(list: Value, target: []const u8) bool {
 }
 
 /// start/restart/reload/stop/delete with an ecosystem file.
+/// `file` "-" reads the JSON from stdin, as pm2's start/restart/stop/delete -.
 fn startConfig(x: Ctx, file: []const u8, action: []const u8) !void {
-    const root = config.loadFile(x.a, file, x.configCtx()) catch |e| switch (e) {
+    const from_stdin = std.mem.eql(u8, file, "-");
+    const root = if (from_stdin) blk: {
+        const text = sys.readFileAlloc(x.a, "/dev/stdin", 16 * 1024 * 1024) catch return printErr("Could not read stdin", .{});
+        break :blk std.json.parseFromSliceLeaky(Value, x.a, text, .{}) catch return printErr("stdin is not valid JSON", .{});
+    } else config.loadFile(x.a, file, x.configCtx()) catch |e| switch (e) {
         error.Invalid => return printErr("{s}", .{config.err_msg}),
         else => return e,
     };
-    const apps = config.appsOf(root) catch return printErr("{s}", .{config.err_msg});
+    const apps = config.appsOf(&root) catch return printErr("{s}", .{config.err_msg});
     // Unlike pm2, a relative `cwd` in the file resolves against the file's
     // folder, so the file starts the same from any directory (or the Finder).
     const dir = std.Io.Dir.path.dirname(try std.Io.Dir.path.resolveAlloc(x.a, &.{ x.cwd, file })) orelse "/";
@@ -1622,6 +1649,8 @@ fn startConfig(x: Ctx, file: []const u8, action: []const u8) !void {
             if (!keep) continue;
         }
         const running = existsTarget(list, cfg.name);
+        // As pm2's actionFromJson, a restart from stdin skips apps not running.
+        if (from_stdin and !running and (eq(u8, action, "restart") or eq(u8, action, "reload"))) continue;
         if (eq(u8, action, "stop") or eq(u8, action, "delete")) {
             if (!running) {
                 config.warn("Process {s} not found", .{cfg.name});
@@ -1647,7 +1676,7 @@ fn cmdAction(x: Ctx, method: []const u8, action: []const u8) !void {
     if (pos.len == 0) return printErr("missing required argument 'id|name|namespace|all|json|stdin'", .{});
     var cl = try x.client();
     for (pos) |target| {
-        if (config.isConfigFile(target)) {
+        if (config.isConfigFile(target) or std.mem.eql(u8, target, "-")) {
             try startConfig(x, target, method);
             return;
         }
@@ -1713,7 +1742,14 @@ fn cmdLogs(x: Ctx) !void {
     if (!x.p.has("@nostream") and (x.p.has("@json") or x.p.has("@format")))
         return streamStructured(x, target, x.p.has("@json"), want_out, want_err, hl);
     var cl = try x.client();
-    const procs = if (std.mem.eql(u8, target, "all")) try cl.call("list", .{}) else try cl.call("describe", .{ .target = target });
+    // pm2's `/pattern/` target: every app whose name matches.
+    const re = regex.fromTarget(x.a, target);
+    var procs = if (std.mem.eql(u8, target, "all") or re != null) try cl.call("list", .{}) else try cl.call("describe", .{ .target = target });
+    if (re) |r| {
+        var kept: std.json.Array = .init(x.a);
+        for (procs.array.items) |p| if (r.matches(x.a, fstr(p, "name"))) try kept.append(p);
+        procs = .{ .array = kept };
+    }
 
     var name_w: usize = 0;
     for (procs.array.items) |p| name_w = @max(name_w, fstr(p, "name").len);
@@ -1744,7 +1780,10 @@ fn cmdLogs(x: Ctx) !void {
     while (try cl.readMessage()) |ev| {
         if (!std.mem.eql(u8, fstr(ev, "event"), "log")) continue;
         const id = fint(ev, "pm_id");
-        if (!std.mem.eql(u8, target, "all") and std.mem.findScalar(i64, ids.items, id) == null) continue;
+        if (re) |r| {
+            // As pm2's stream, apps started later match too.
+            if (!r.matches(x.a, fstr(ev, "name"))) continue;
+        } else if (!std.mem.eql(u8, target, "all") and std.mem.findScalar(i64, ids.items, id) == null) continue;
         const is_err = std.mem.eql(u8, fstr(ev, "stream"), "err");
         if ((is_err and !want_err) or (!is_err and !want_out)) continue;
         partial.clearRetainingCapacity();
@@ -1772,6 +1811,7 @@ fn streamStructured(x: Ctx, target: []const u8, json: bool, want_out: bool, want
     _ = try cl.call("subscribe", .{});
     const w = x.out.w();
     const eq = std.mem.eql;
+    const re = regex.fromTarget(x.a, target);
     var tb: [64]u8 = undefined;
     while (try cl.readMessage()) |ev| {
         const at = if (field(ev, "at") == .integer) fint(ev, "at") else sys.realtimeMs();
@@ -1796,7 +1836,9 @@ fn streamStructured(x: Ctx, target: []const u8, json: bool, want_out: bool, want
         }
         if (!eq(u8, kind, "log")) continue;
         const id = fint(ev, "pm_id");
-        if (!eq(u8, target, "all") and !eq(u8, target, name) and (std.fmt.parseInt(i64, target, 10) catch -1) != id) continue;
+        if (re) |r| {
+            if (!r.matches(x.a, name)) continue;
+        } else if (!eq(u8, target, "all") and !eq(u8, target, name) and (std.fmt.parseInt(i64, target, 10) catch -1) != id) continue;
         const is_err = eq(u8, fstr(ev, "stream"), "err");
         const data = fstr(ev, "data");
         if (json) {

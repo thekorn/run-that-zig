@@ -79,10 +79,20 @@ Supported commands: `start`, `stop`, `restart`, `reload`, `delete`, `list`
 `flush`, `reloadLogs`, `save`, `resurrect`, `reset`, `sendSignal`, `pid`,
 `scale`, `startup`, `unstartup`, `ping`, `kill`, `startOrRestart`,
 `startOrReload`, `startOrGracefulReload`, `cleardump`, `id`, `env`, `update`,
-`send`, `attach`, `ecosystem` (`init`), `serve` (`expose`), `report`, `slist` (`sysinfos`), and the module commands
+`send`, `attach`, `ecosystem` (`init`), `serve` (`expose`), `report`, `slist` (`sysinfos`), `examples`, and the module commands
 `install`, `uninstall`, `set`, `multiset`, `unset`, `get`, `conf`, `config`. Run `rtz help` for the start options.
 
 Targets work as in pm2: an id, a name, a namespace, `all`, or a config file.
+`-` reads a JSON config from stdin (`cat apps.json | rtz start -`); `restart -`
+skips apps that are not running, as pm2 does. `rtz logs /pattern/` shows
+every app whose name matches the JavaScript-style regular expression,
+including apps started later; rtz has its own small matcher, so lookarounds
+and backreferences are not supported.
+
+As pm2's processIsDead, a stop waits for the app's whole process group, not
+just its main process: every `kill_retry_time` (default 100 ms) it checks
+whether the group is gone, and after `kill_timeout` it SIGKILLs the group.
+With `--no-treekill` only the main process counts.
 Ecosystem files can be JSON, YAML (`.yml`/`.yaml`) or `.config.js` (evaluated
 with `node`), and use pm2's keys: `script`, `args`, `interpreter`, `interpreter_args`, `cwd`, `env`,
 `env_<name>`, `namespace`, `autorestart`, `max_restarts`, `min_uptime`,
@@ -92,7 +102,7 @@ with `node`), and use pm2's keys: `script`, `args`, `interpreter`, `interpreter_
 `watch`, `ignore_watch`, `watch_delay`, `cron_restart`, `instances`, `exec_mode`,
 `instance_var`, `increment_var`, `wait_ready`, `listen_timeout`, `log_type`,
 `autostart`, `treekill`, `filter_env`, `shutdown_with_message`, `uid` (alias `user`), `gid`,
-`append_env_to_name`, `execute_command`.
+`append_env_to_name`, `name_prefix` (names become `<prefix>:<name>`), `execute_command`, `kill_retry_time`.
 
 An app gets the environment of the shell that starts it, then `env`, then
 `env_<name>` with `--env <name>`. As in pm2, `restart` and `reload` by name or
