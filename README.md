@@ -1,4 +1,6 @@
-<img src="assets/rtz-icon-dark.png" alt="rtz app icon" width="128">
+<p align="center">
+  <img src="assets/rtz-icon-dark.png" alt="rtz app icon" width="128">
+</p>
 
 # run-that-zig
 
