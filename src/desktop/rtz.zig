@@ -74,7 +74,7 @@ pub const Daemon = struct {
     }
 
     fn call(d: *Daemon, a: Allocator, method: []const u8) !Value {
-        const req = try std.fmt.allocPrint(a, "{{\"id\":{d},\"method\":\"{s}\",\"params\":{{}}}}\n", .{ d.next_id, method });
+        const req = try a.print("{{\"id\":{d},\"method\":\"{s}\",\"params\":{{}}}}\n", .{ d.next_id, method });
         d.next_id += 1;
         sys.writeAll(d.fd, req);
         while (true) {
@@ -242,26 +242,26 @@ pub fn lastLines(text: []const u8, max_lines: usize) []const u8 {
 pub fn formatMemory(buf: []u8, bytes: u64) []const u8 {
     const f: f64 = @floatFromInt(bytes);
     return (if (bytes < 1024)
-        std.fmt.bufPrint(buf, "{d}b", .{bytes})
+        std.mem.print(buf, "{d}b", .{bytes})
     else if (bytes < 1024 * 1024)
-        std.fmt.bufPrint(buf, "{d:.1}kb", .{f / 1024})
+        std.mem.print(buf, "{d:.1}kb", .{f / 1024})
     else if (bytes < 1024 * 1024 * 1024)
-        std.fmt.bufPrint(buf, "{d:.1}mb", .{f / (1024 * 1024)})
+        std.mem.print(buf, "{d:.1}mb", .{f / (1024 * 1024)})
     else
-        std.fmt.bufPrint(buf, "{d:.1}gb", .{f / (1024 * 1024 * 1024)})) catch "?";
+        std.mem.print(buf, "{d:.1}gb", .{f / (1024 * 1024 * 1024)})) catch "?";
 }
 
 /// pm2's uptime column: "12s", "5m", "3h", "2D".
 pub fn formatUptime(buf: []u8, ms: i64) []const u8 {
     const s = @divTrunc(@max(ms, 0), 1000);
     return (if (s < 60)
-        std.fmt.bufPrint(buf, "{d}s", .{s})
+        std.mem.print(buf, "{d}s", .{s})
     else if (s < 3600)
-        std.fmt.bufPrint(buf, "{d}m", .{@divTrunc(s, 60)})
+        std.mem.print(buf, "{d}m", .{@divTrunc(s, 60)})
     else if (s < 86400)
-        std.fmt.bufPrint(buf, "{d}h", .{@divTrunc(s, 3600)})
+        std.mem.print(buf, "{d}h", .{@divTrunc(s, 3600)})
     else
-        std.fmt.bufPrint(buf, "{d}D", .{@divTrunc(s, 86400)})) catch "?";
+        std.mem.print(buf, "{d}D", .{@divTrunc(s, 86400)})) catch "?";
 }
 
 test lastLines {

@@ -14,8 +14,8 @@ pub fn main(init: std.process.Init) !void {
     const env = init.environ_map;
     widenPath(a, env.get("PATH") orelse "");
 
-    const root = if (env.get("RTZ_HOME")) |h| h else try std.fmt.allocPrint(a, "{s}/.rtz", .{env.get("HOME") orelse "/tmp"});
-    const sock = try std.fmt.allocPrintSentinel(a, "{s}/rtz.sock", .{root}, 0);
+    const root = if (env.get("RTZ_HOME")) |h| h else try a.print("{s}/.rtz", .{env.get("HOME") orelse "/tmp"});
+    const sock = try a.printSentinel("{s}/rtz.sock", .{root}, 0);
 
     const app = try nanoui.App.create(init, .{ .name = "rtz" });
     defer app.destroy();
@@ -48,14 +48,14 @@ fn tick(ctx: ?*anyopaque) callconv(.c) void {
 fn findCli(a: std.mem.Allocator) []const u8 {
     var buf: [4096]u8 = undefined;
     if (sys.selfExe(&buf)) |self| {
-        const dir = std.fs.path.dirname(self) orelse ".";
-        const z = std.fmt.allocPrintSentinel(a, "{s}/rtz", .{dir}, 0) catch return "";
+        const dir = std.Io.Dir.path.dirname(self) orelse ".";
+        const z = a.printSentinel("{s}/rtz", .{dir}, 0) catch return "";
         if (sys.isExecutable(z)) return z;
     } else |_| {}
     const path = std.c.getenv("PATH") orelse return "";
     var it = std.mem.splitScalar(u8, std.mem.span(path), ':');
     while (it.next()) |dir| {
-        const z = std.fmt.allocPrintSentinel(a, "{s}/rtz", .{dir}, 0) catch return "";
+        const z = a.printSentinel("{s}/rtz", .{dir}, 0) catch return "";
         if (sys.isExecutable(z)) return z;
     }
     return "";

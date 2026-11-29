@@ -197,7 +197,7 @@ pub const State = struct {
     fn startFile(s: *State, path: []const u8) void {
         // Ecosystem files resolve relative `cwd`s against the directory
         // the CLI runs in: the file's own.
-        s.runIn(&.{ "start", path }, std.fs.path.dirname(path) orelse "/");
+        s.runIn(&.{ "start", path }, std.Io.Dir.path.dirname(path) orelse "/");
     }
 
     /// Runs `rtz args...`; its output arrives in `message`.
@@ -206,7 +206,7 @@ pub const State = struct {
     }
 
     fn daemonHome(s: *State) []const u8 {
-        return std.fs.path.dirname(s.daemon.sock) orelse "/";
+        return std.Io.Dir.path.dirname(s.daemon.sock) orelse "/";
     }
 
     fn record(s: *State, args: []const []const u8) void {
