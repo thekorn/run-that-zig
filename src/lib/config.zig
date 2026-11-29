@@ -604,7 +604,7 @@ test "resolve builds docker apps without the host's script or environment" {
     const bin = try a.print("/tmp/rtz-config-test-{d}", .{c.getpid()});
     try sys.mkdirP(a, bin);
     defer _ = sys.runArgv(a, &.{ "/bin/rm", "-rf", bin }) catch {};
-    _ = c.symlink("/bin/true", try a.printSentinel("{s}/docker", .{bin}, 0));
+    _ = c.symlink("/bin/sh", try a.printSentinel("{s}/docker", .{bin}, 0));
     try env.put("PATH", bin);
     try env.put("SHELL_ONLY", "leak");
     ctx.cwd = "/srv";
