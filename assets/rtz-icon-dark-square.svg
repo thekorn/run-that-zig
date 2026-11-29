@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#25221b"/><stop offset="1" stop-color="#14120d"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f2b350"/><stop offset="1" stop-color="#e39a30"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#tile)"/>
+  
+  <g transform="translate(512 512) scale(1.12) translate(-512 -512)">
+    <rect x="170" y="584" width="108" height="132" rx="26" fill="#edeae2"/>
+    <rect x="314" y="443" width="108" height="273" rx="26" fill="#c9b48a"/>
+    <rect x="458" y="518" width="108" height="198" rx="26" fill="#d9963a"/>
+    <rect x="602" y="280" width="108" height="436" rx="26" fill="url(#amber)"/>
+    <rect x="746" y="386" width="108" height="330" rx="26" fill="#c9b48a"/>
+    <rect x="158" y="738" width="708" height="16" rx="8" fill="#c9b48a" fill-opacity="0.55"/>
+  </g>
+</svg>

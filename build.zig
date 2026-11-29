@@ -125,6 +125,7 @@ fn desktop(
     _ = bundle.add("Contents/Info.plist", info_plist);
     _ = bundle.addCopyFile(exe.getEmittedBin(), "Contents/MacOS/rtz-desktop");
     _ = bundle.addCopyFile(cli.getEmittedBin(), "Contents/MacOS/rtz");
+    _ = bundle.addCopyFile(b.path("assets/RTZ.icns"), "Contents/Resources/RTZ.icns");
     app_step.dependOn(&b.addInstallDirectory(.{
         .source_dir = bundle.getDirectory(),
         .install_dir = .prefix,
@@ -154,6 +155,7 @@ const info_plist =
     \\  <key>CFBundleDisplayName</key><string>rtz</string>
     \\  <key>CFBundleIdentifier</key><string>com.github.thekorn.rtz</string>
     \\  <key>CFBundleExecutable</key><string>rtz-desktop</string>
+    \\  <key>CFBundleIconFile</key><string>RTZ</string>
     \\  <key>CFBundlePackageType</key><string>APPL</string>
     \\  <key>CFBundleShortVersionString</key><string>
 ++ version ++

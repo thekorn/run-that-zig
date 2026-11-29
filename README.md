@@ -1,3 +1,5 @@
+<img src="assets/rtz-icon-dark.png" alt="rtz app icon" width="128">
+
 # run-that-zig
 
 ![rtz demo: ecosystem start, cluster scale and zero-downtime reload, autorestart, logs, watch mode, monit, save and resurrect](docs/rtz-demo.gif)
