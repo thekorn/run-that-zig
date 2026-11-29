@@ -59,7 +59,7 @@ pub fn build(b: *std.Build) void {
     e2e.has_side_effects = true;
     b.step("e2e", "Run end-to-end daemon tests").dependOn(&e2e.step);
 
-    desktop(b, target, optimize, lib, exe, test_step);
+    desktop(b, target, optimize, lib, exe, test_step, test_runner);
 
     // The rule set zlinter's README recommends; see RULES.md in zlinter for more.
     // Short names such as `a` for an allocator are idiomatic here, so the
@@ -97,6 +97,7 @@ fn desktop(
     lib: *std.Build.Module,
     cli: *std.Build.Step.Compile,
     test_step: *std.Build.Step,
+    test_runner: std.Build.Step.Compile.TestRunner,
 ) void {
     const app_step = b.step("app", "Build the Mac app, zig-out/RTZ.app");
     const run_step = b.step("run-app", "Open the Mac app's window");
@@ -142,7 +143,11 @@ fn desktop(
         .target = target,
         .optimize = optimize,
         .imports = imports,
-    }) });
+    }), .test_runner = test_runner });
+    // Instrumented for zig-cov like lib and the CLI; nanoui stays uninstrumented.
+    // Zig's own test runner would clash with lib's coverage stubs.
+    tests.use_llvm = cli.use_llvm;
+    tests.root_module.fuzz = lib.fuzz;
     test_step.dependOn(&b.addRunArtifact(tests).step);
 }
 
