@@ -368,8 +368,47 @@ test "regex matches like JavaScript's test()" {
             return e;
         };
     }
-    for ([_][]const u8{ "(", "a)", "[a", "*a", "a{3,2}", "(?=x)", "[z-a]", "a{2000}" }) |bad|
+    for ([_][]const u8{ "(", "a)", "[a", "*a", "a{3,2}", "(?=x)", "[z-a]", "a{2000}", "\\", "[\\" }) |bad|
         try std.testing.expectError(error.Invalid, Regex.compile(a, bad));
     try std.testing.expect(fromTarget(a, "/^ap/") != null);
     try std.testing.expect(fromTarget(a, "api") == null and fromTarget(a, "//") == null and fromTarget(a, "/(/") == null);
+}
+
+test "escapes, classes and quantifiers agree with JavaScript" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Expected results from node's RegExp.prototype.test.
+    const cases = [_]struct { []const u8, []const u8, bool }{
+        .{ "^\\x41\\x2d$", "A-", true },
+        .{ "^[\\d\\s]+$", "1 2", true },
+        .{ "^[\\d\\s]+$", "1a", false },
+        .{ "^[\\x30-\\x39]$", "5", true },
+        .{ "^[\\t-\\r]$", "\n", true },
+        .{ "^[\\b]$", "\x08", true },
+        .{ "^[^\\w]$", "_", false },
+        .{ "^(?:ab)+$", "abab", true },
+        .{ "^(?:ab)+$", "aba", false },
+        .{ "^a{2,}?$", "aaaa", true },
+        .{ "^a{2,}$", "a", false },
+        .{ "^\\W\\D$", "-x", true },
+        .{ "\\Bpi", "api", true },
+        .{ "\\Bap", "api", false },
+        .{ "^a??b$", "b", true },
+        .{ "^.$", "\n", false },
+        .{ "^\\n\\t\\0$", "\n\t\x00", true },
+        .{ "^\\/x\\]$", "/x]", true },
+        .{ "^[a-]$", "-", true },
+        .{ "^ab|cd$", "abx", true },
+        .{ "^(ab|cd)$", "abx", false },
+        .{ "a{1,2}{", "aa{", true },
+        .{ "^[\\d-z]+$", "1-z", true },
+    };
+    for (cases) |cs| {
+        const re = try Regex.compile(a, cs[0]);
+        std.testing.expectEqual(cs[2], re.matches(a, cs[1])) catch |e| {
+            std.debug.print("/{s}/.test(\"{s}\")\n", .{ cs[0], cs[1] });
+            return e;
+        };
+    }
 }

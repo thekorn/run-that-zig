@@ -629,3 +629,30 @@ test "errors carry line numbers" {
     try expectYamlError("a: 1\n---\nb: 2\n", 2, "multiple YAML documents");
     try expectYamlError("just text\nkey: v\n", 2, "bad indentation");
 }
+
+test "quoted keys, block scalar headers and scalar types as js-yaml reads them" {
+    // Expected values from js-yaml 4, except where noted.
+    try expectYaml("\"quoted: key\": 1\n'single': 2\nlast: 0o17\n", "{\"quoted: key\":1,\"single\":2,\"last\":15}");
+    try expectYaml("a: |2\n    two extra\n  base\nb: >+\n  kept\n\n\nc: x\n", "{\"a\":\"  two extra\\nbase\\n\",\"b\":\"kept\\n\\n\\n\",\"c\":\"x\"}");
+    try expectYaml("exp: 1e\nhex: 0xZZ\ndot: .5\n", "{\"exp\":\"1e\",\"hex\":\"0xZZ\",\"dot\":0.5}");
+    try expectYaml("a: {b: 1, c}\nd: [1 2]\ns: [a, b\n  , c]\n", "{\"a\":{\"b\":1,\"c\":null},\"d\":[\"1 2\"],\"s\":[\"a\",\"b\",\"c\"]}");
+    try expectYaml("a: \"\\u00e9\\x41\\\\\"\n", "{\"a\":\"éA\\\\\"}");
+    try expectYaml("%YAML 1.2\n--- {a: 1}\n...\n", "{\"a\":1}");
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+    const v = try parse(arena.allocator(), "big: 99999999999999999999\ninf: -.inf\nnan: .NaN\n", &diag);
+    // js-yaml makes the big integer a float; rtz keeps its digits for the JSON tree.
+    try std.testing.expectEqualStrings("99999999999999999999", v.object.get("big").?.number_string);
+    try std.testing.expect(std.math.isNegativeInf(v.object.get("inf").?.float));
+    try std.testing.expect(std.math.isNan(v.object.get("nan").?.float));
+}
+
+test "flow and block scalar errors carry line numbers" {
+    try expectYamlError("a: 1\nb: {c: 1 d: 2}\n", 2, "expected ',' or '}' in flow mapping");
+    try expectYamlError("a: |x\n  t\n", 1, "invalid block scalar header");
+    try expectYamlError("a: \"x\" y\n", 1, "unexpected text after value");
+    try expectYamlError("a: [*x]\n", 1, "anchors, aliases and tags");
+    try expectYamlError("a: [1, 2]]\n", 1, "unbalanced");
+}
