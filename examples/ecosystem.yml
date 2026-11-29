@@ -1,10 +1,10 @@
-# Run from the repository root, since relative paths resolve against it:
+# A relative cwd resolves against this file's folder, so run it from anywhere:
 #   rtz start examples/ecosystem.yml
 #   rtz start examples/ecosystem.yml --env production
 apps:
   - name: sample
     script: sample.js
-    cwd: examples
+    cwd: .
     args: foo bar
     env:
       INTERVAL_MS: 1000

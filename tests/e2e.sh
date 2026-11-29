@@ -321,6 +321,11 @@ check "YAML env_production applies" "1" sh -c "grep -c 'hello from yaml-a with y
 check "YAML scalars keep their types" "false 500" field '.[] | select(.name=="yaml-b") | "\(.pm2_env.autorestart) \(.pm2_env.kill_timeout)"'
 rtz delete ecosystem.yml >/dev/null
 check "delete with a YAML file removes its apps" "0" field 'length'
+mkdir -p nested/app
+printf 'apps:\n  - name: nested\n    script: sleep\n    args: [1000]\n    cwd: app\n' > nested/ecosystem.yml
+rtz start nested/ecosystem.yml >/dev/null 2>&1
+check "a relative cwd resolves against the file's folder" "$WORK/nested/app" field '.[] | select(.name=="nested") | .pm2_env.pm_cwd'
+rtz delete nested >/dev/null
 printf 'apps:\n  - name: bad\n   script: x\n' > broken.yaml
 check "malformed YAML names the line" "1" sh -c "\"$RTZ\" start broken.yaml 2>&1 | grep -c 'line 3: bad indentation'"
 rtz start ecosystem.json --env production >/dev/null 2>&1

@@ -1596,6 +1596,9 @@ fn startConfig(x: Ctx, file: []const u8, action: []const u8) !void {
         else => return e,
     };
     const apps = config.appsOf(root) catch return printErr("{s}", .{config.err_msg});
+    // Unlike pm2, a relative `cwd` in the file resolves against the file's
+    // folder, so the file starts the same from any directory (or the Finder).
+    const dir = std.Io.Dir.path.dirname(try std.Io.Dir.path.resolveAlloc(x.a, &.{ x.cwd, file })) orelse "/";
     var only: ?[]const u8 = x.p.str("@only");
     var cl = try x.client();
     const list = try cl.call("list", .{});
@@ -1604,6 +1607,10 @@ fn startConfig(x: Ctx, file: []const u8, action: []const u8) !void {
     for (apps) |entry| {
         if (entry != .object) return printErr("each app must be an object", .{});
         var obj = entry.object;
+        if (obj.get("cwd")) |v| {
+            if (v == .string and !std.Io.Dir.path.isAbsolute(v.string) and !std.mem.startsWith(u8, v.string, "~"))
+                try obj.put(x.a, "cwd", .{ .string = try std.Io.Dir.path.join(x.a, &.{ dir, v.string }) });
+        }
         // CLI options apply on top of the file, as in pm2.
         var it = x.p.opts.iterator();
         while (it.next()) |e| if (e.key_ptr.*[0] != '@') try obj.put(x.a, e.key_ptr.*, e.value_ptr.*);

@@ -66,8 +66,8 @@ rtz start app.js --watch --ignore-watch "logs,*.tmp" --watch-delay 1
 `examples/` has a small app to try this with: `sample.js` logs a tick every
 `INTERVAL_MS` (default 1000) and exits on `SIGINT`/`SIGTERM`, and
 `ecosystem.config.js` and `ecosystem.yml` start it as `sample`, with a 5 s
-interval under `--env production`. Run the YAML file from the repository root,
-since its relative `cwd` resolves against the current directory.
+interval under `--env production`. Both start from any directory: unlike pm2,
+rtz resolves a relative `cwd` in an ecosystem file against the file's folder.
 
 ```sh
 rtz start examples/sample.js
