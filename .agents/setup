@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Prepares a fresh Amp orb: installs Nix and devenv, builds the devenv
-# environment pinned by devenv.lock (Zig, ZLS, node, jq), exports it to login
-# shells in this repository, and warms the Zig build cache.
+# Prepares a fresh Amp orb: installs devenv with the orb's preinstalled Nix,
+# builds the devenv environment pinned by devenv.lock (Zig, ZLS, node, jq),
+# exports it to login shells in this repository, and warms the Zig build cache.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -17,15 +17,6 @@ step() {
 }
 
 nix_profile="$HOME/.nix-profile"
-
-install_nix() {
-  if [[ ! -x "$nix_profile/bin/nix" ]]; then
-    curl -fsSL https://nixos.org/nix/install | sh -s -- --no-daemon --yes
-  fi
-  mkdir -p "$HOME/.config/nix"
-  grep -qs '^experimental-features' "$HOME/.config/nix/nix.conf" ||
-    echo 'experimental-features = nix-command flakes' >>"$HOME/.config/nix/nix.conf"
-}
 
 install_devenv() {
   command -v devenv >/dev/null || nix profile add nixpkgs#devenv
@@ -61,10 +52,11 @@ warm_build() {
   devenv --no-tui shell -- bash -c 'zig version && zig build && zig build test'
 }
 
-# The Nix installer cannot update this running script's environment.
+# The orb provides Nix with flakes enabled. Its login-shell profile puts
+# packages from `nix profile add` (devenv) on PATH; this script may not run in
+# a login shell, so load it here.
 # shellcheck disable=SC1091
-step "nix" install_nix
-source "$nix_profile/etc/profile.d/nix.sh"
+source /etc/profile.d/nix.sh
 step "devenv" install_devenv
 step "devenv environment" build_devenv
 step "login shell hook" hook_login_shells
